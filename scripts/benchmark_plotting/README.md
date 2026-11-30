@@ -10,13 +10,14 @@ described in [plan.md](plan.md) is finished; the pre-refactor scripts are gone.
   `config → discover → load → validate_loaded → prepare → validate_prepared → render → publish`.
 - `pipelinesteps/`: one module per step (`prepare_*`/`render_*` split into `timing` and `memory`).
 - `helpers/`: only code shared by at least two steps.
+- `helpers/structures.py`: the objects passed between steps (`TimingRun`, `MemoryRun`, `Plan`, `Curve`, `Trace`, ...). Flat dataclasses with attribute access instead of nested dicts; metadata stays a dict as in the files (`run.benchmark`, `run.memory`), properties give the fields every step needs (`run.scale_factor`, `run.measured_plans`, ...).
 - `testing/`: tests per step/helper.
 - Root: entry point, `config.yaml`, `requirements.txt`, docs.
 - Subcommands: `timing`, `memory`, `update-index` (rebuilds `index.html` from existing manifests only).
 - Plot kinds are one table in `plot.py`: `kind → (prepare function, render function)`; which runs/kinds are used comes from the config. A new plot = one prepare function + one render function + one table row.
 
 ### Responsibilities per step
-- `load`: read files into plain structures. No checks.
+- `load`: read files into the run objects of `helpers/structures.py`. No checks; a missing section becomes `None` for `validate` to report.
 - `validate`: only critical checks. Structural problem → raise. Statistical gap → notice, plot anyway. Do not add checks just because the module exists.
 - `prepare`: all computation. Pure functions, data in → arrays/tables out. The only place where numbers are derived.
 - `render`: arrays → matplotlib figure. No computation, no file I/O.
@@ -24,7 +25,7 @@ described in [plan.md](plan.md) is finished; the pre-refactor scripts are gone.
 - Notices: one `warn()` prints to stderr and records the message for the manifest. Never only one of both.
 
 ### Coding style
-- Readable for intermediate Python: plain loops, pandas/numpy calls, small comprehensions. No decorators, metaclasses, generators, functional tricks or frameworks. Type hints on signatures only.
+- Readable for intermediate Python: plain loops, pandas/numpy calls, small comprehensions. No decorators (except `@dataclass` and `@property` in `helpers/structures.py`), metaclasses, generators, functional tricks or frameworks. Type hints on signatures and dataclass fields only.
 - One function per logical task. No micro-helpers, no god functions.
 - One-line comment before each logical block, technical, saying what the next lines do (may restate the code; it is there to speed up reading).
 - Blank lines separate logical blocks.
@@ -69,8 +70,8 @@ python3 scripts/benchmark_plotting/plot.py memory --runs DIR ... --plots timelin
 python3 scripts/benchmark_plotting/plot.py update-index           # rebuild index.html only
 ```
 
-- `timing` compares two experiment directories containing `results.json` (nested format with `metadata` and `queries`). Plots: `change_ci`, `rounds`, `metric_comparison`, `metric_relationships`, `duration_exceedance`, `cross_scale`. Metrics: `total_response_time`, `plan_duration`, `operator_work`.
-- `memory` reads run directories with `memory_samples.csv`, `memory_summary.json` and `memtrack_events.csv`. Plots: `timeline` (rounds 1 and 2), `mean` (rounds 2..N), `stacked` (all rounds), `overview`, `cross_scale`. `overview` takes one run per execution mode and scale factor, `cross_scale` one merged and one non-merged run per mode and scale factor; request them in separate calls when the run sets differ.
+- `timing` compares two experiment directories containing `results.json` (`metadata.benchmark` with the run settings, and `queries`). Plots: `change_ci`, `rounds`, `metric_comparison`, `metric_relationships`, `duration_exceedance`, `cross_scale`. Metrics: `total_response_time`, `plan_duration`, `operator_work`.
+- `memory` reads run directories with `memory_samples.csv`, `memory_summary.json` (`metadata.benchmark`, `metadata.memory`, `plans`) and `memtrack_events.csv`. Plots: `timeline` (rounds 1 and 2), `mean` (rounds 2..N), `stacked` (all rounds), `overview`, `cross_scale`. `overview` takes one run per execution mode and scale factor, `cross_scale` one merged and one non-merged run (`mat_merging.into_join`) per mode and scale factor; request them in separate calls when the run sets differ.
 - Flags override the YAML key of the same name: `--baseline`, `--comparison`, `--baseline-label`, `--comparison-label`, `--metrics`, `--queries`, `--plots`, `--min-ci-n`, `--output-dir` (timing); `--runs`, `--plots`, `--output-dir` (memory). Other keys (pagination, bootstrap, cross-scale settings) are set in the YAML; `--config FILE` selects another YAML. Paths in the YAML are relative to the YAML file.
 - Output: one batch directory per run under `output_dir` (`benchmarking/plots/runtime` or `benchmarking/plots/memory`) containing the figures and `manifest.json`; `index.html` beside the batches lists them.
 - Adding a plot: one prepare function, one render function, one row in the table in `plot.py`.

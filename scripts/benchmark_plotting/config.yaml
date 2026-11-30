@@ -2,10 +2,10 @@
 # flags override keys one to one (see README).
 timing:
   baseline:
-    directory: ../../benchmarking/data/materialize_into_join=false/concurrent/2026-11-01T04-30-18Z_sf-100_runs-20_workers-48
+    directory: ../../benchmarking/data/into_join=false/concurrent/2026-11-01T04-30-18Z_sf-100_runs-20_workers-48
     label: Unmerged
   comparison:
-    directory: ../../benchmarking/data/materialize_into_join=true/concurrent/2026-11-01T16-06-20Z_sf-100_runs-20_workers-48
+    directory: ../../benchmarking/data/into_join=true/concurrent/2026-11-01T16-06-20Z_sf-100_runs-20_workers-48
     label: Merged
   metrics: [total_response_time, plan_duration, operator_work]
   queries: null
@@ -23,12 +23,12 @@ timing:
     scaling_interval: [50, 100]
     color_limits: [-20, 20]
     pairs:
-      - baseline: ../../benchmarking/data/materialize_into_join=false/concurrent/2026-11-01T04-17-17Z_sf-2_runs-20_workers-48
-        comparison: ../../benchmarking/data/materialize_into_join=true/concurrent/2026-11-01T15-53-44Z_sf-2_runs-20_workers-48
-      - baseline: ../../benchmarking/data/materialize_into_join=false/concurrent/2026-11-01T04-17-51Z_sf-50_runs-20_workers-48
-        comparison: ../../benchmarking/data/materialize_into_join=true/concurrent/2026-11-01T15-54-17Z_sf-50_runs-20_workers-48
-      - baseline: ../../benchmarking/data/materialize_into_join=false/concurrent/2026-11-01T04-30-18Z_sf-100_runs-20_workers-48
-        comparison: ../../benchmarking/data/materialize_into_join=true/concurrent/2026-11-01T16-06-20Z_sf-100_runs-20_workers-48
+      - baseline: ../../benchmarking/data/into_join=false/concurrent/2026-11-01T04-17-17Z_sf-2_runs-20_workers-48
+        comparison: ../../benchmarking/data/into_join=true/concurrent/2026-11-01T15-53-44Z_sf-2_runs-20_workers-48
+      - baseline: ../../benchmarking/data/into_join=false/concurrent/2026-11-01T04-17-51Z_sf-50_runs-20_workers-48
+        comparison: ../../benchmarking/data/into_join=true/concurrent/2026-11-01T15-54-17Z_sf-50_runs-20_workers-48
+      - baseline: ../../benchmarking/data/into_join=false/concurrent/2026-11-01T04-30-18Z_sf-100_runs-20_workers-48
+        comparison: ../../benchmarking/data/into_join=true/concurrent/2026-11-01T16-06-20Z_sf-100_runs-20_workers-48
   output_dir: ../../benchmarking/plots/runtime
 
 memory:

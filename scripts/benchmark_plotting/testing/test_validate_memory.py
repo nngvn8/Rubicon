@@ -9,27 +9,35 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from helpers import notices
+from helpers.structures import MemoryRun, Plan
 from pipelinesteps import validate
 
 EVENT_COLUMNS = ["t_ns", "plan", "item", "value", "kind", "alloc_id"]
+DIRECTORY = Path("/x/run")
+
+
+def make_plan(plan_id, round_number, end_ns, query="q"):
+    return Plan(plan_id=plan_id, query=query, round=round_number, warmup=False, start_ns=0, end_ns=end_ns)
 
 
 def make_run(samples=None, events=None, plans=None):
+    # Every measured plan has a curve; the curves themselves are not read by validate.
     samples = samples if samples is not None else [(1, 10), (2, 20)]
     events = events if events is not None else [(1, 1, 1, 0, 3, 0)]
-    return {"directory": Path("/x/run"),
-            "summary": {"metadata": {"baseline_bytes": 5}, "plans": plans or []},
-            "samples": pd.DataFrame(samples, columns=["timestamp_ns", "rss_bytes"]),
-            "events": pd.DataFrame(events, columns=EVENT_COLUMNS),
-            "curves": {"plans": {plan["plan_id"]: {} for plan in plans or []}}}
+    return MemoryRun(directory=DIRECTORY, summary_path=DIRECTORY / "memory_summary.json",
+                     rss_path=DIRECTORY / "memory_samples.csv", events_path=DIRECTORY / "memtrack_events.csv",
+                     benchmark={"setup": {}}, memory={"baseline_bytes": 5}, plans=plans or [],
+                     rss_samples=pd.DataFrame(samples, columns=["timestamp_ns", "rss_bytes"]),
+                     events=pd.DataFrame(events, columns=EVENT_COLUMNS),
+                     plan_curves={plan.plan_id: None for plan in plans or []})
 
 
 def benchmark_run(mode="sequential", scale=100, merged=None):
-    # A valid run with benchmark metadata; merged=None leaves the variant unrecorded.
+    # A valid run with benchmark metadata; merged=None leaves mat_merging unrecorded.
     run = make_run()
-    run["summary"]["metadata"]["benchmark"] = {"execution_mode": mode, "scale_factor": scale}
+    run.benchmark = {"setup": {"execution_mode": mode, "scale_factor": scale}}
     if merged is not None:
-        run["summary"]["metadata"]["benchmark"]["variant"] = {"materialize_into_join": merged}
+        run.benchmark["mat_merging"] = {"into_join": merged}
     return run
 
 
@@ -50,14 +58,16 @@ class ValidateMemoryTests(unittest.TestCase):
             validate.validate_memory_loaded([make_run(events=[(1, 1, 1, 8, 0, 0)])], ["timeline"])
 
     def test_broken_summary_samples_or_events_raise(self):
-        def drop_plans(run): run["summary"].pop("plans")
-        def negative_baseline(run): run["summary"]["metadata"]["baseline_bytes"] = -1
-        def negative_rss(run): run["samples"].loc[0, "rss_bytes"] = -1
-        def missing_sample_column(run): run["samples"] = run["samples"].drop(columns="rss_bytes")
-        def missing_event_column(run): run["events"] = run["events"].drop(columns="alloc_id")
-        def unknown_event_kind(run): run["events"].loc[0, "kind"] = 7
-        for breaks in (drop_plans, negative_baseline, negative_rss, missing_sample_column, missing_event_column,
-                       unknown_event_kind):
+        def drop_plans(run): run.plans = None
+        def drop_memory_metadata(run): run.memory = None
+        def drop_setup(run): run.benchmark.pop("setup")
+        def negative_baseline(run): run.memory["baseline_bytes"] = -1
+        def negative_rss(run): run.rss_samples.loc[0, "rss_bytes"] = -1
+        def missing_sample_column(run): run.rss_samples = run.rss_samples.drop(columns="rss_bytes")
+        def missing_event_column(run): run.events = run.events.drop(columns="alloc_id")
+        def unknown_event_kind(run): run.events.loc[0, "kind"] = 7
+        for breaks in (drop_plans, drop_memory_metadata, drop_setup, negative_baseline, negative_rss, missing_sample_column,
+                       missing_event_column, unknown_event_kind):
             run = make_run()
             breaks(run)
             with self.subTest(breaks.__name__), self.assertRaises(ValueError):
@@ -69,16 +79,16 @@ class ValidateMemoryTests(unittest.TestCase):
             validate.validate_memory_loaded([make_run(events=[(1, 0, 0, 3, 4, 0)])], ["timeline"])
         self.assertEqual(len(notices.take_notices()), 1)
 
-    def test_overview_rejects_two_variants_of_one_scale_even_with_cross_scale(self):
+    def test_overview_rejects_two_mat_mergings_of_one_scale_even_with_cross_scale(self):
         # Merged and non-merged at the same SF are valid for cross_scale but would overwrite each other in overview.
         runs = [benchmark_run(merged=False), benchmark_run(merged=True)]
         validate.validate_memory_loaded(runs, ["cross_scale"])
         with self.assertRaises(ValueError):
             validate.validate_memory_loaded(runs, ["overview", "cross_scale"])
 
-    def test_comparison_kinds_need_mode_scale_variant_and_matching_scales(self):
+    def test_comparison_kinds_need_mode_scale_mat_merging_and_matching_scales(self):
         cases = (("no mode", [benchmark_run(mode=None)], ["overview"]),
-                 ("no variant", [benchmark_run()], ["cross_scale"]),
+                 ("no mat_merging", [benchmark_run()], ["cross_scale"]),
                  ("merged SF 50 without non-merged", [benchmark_run(scale=2, merged=False), benchmark_run(scale=2, merged=True),
                                                       benchmark_run(scale=50, merged=True)], ["cross_scale"]))
         for name, runs, plots in cases:
@@ -87,7 +97,7 @@ class ValidateMemoryTests(unittest.TestCase):
 
     def test_mean_view_skipped_with_one_round(self):
         notices.take_notices()
-        plans = [{"plan_id": 1, "round": 1, "warmup": False, "end_ns": 5}]
+        plans = [make_plan(1, 1, 5)]
         with contextlib.redirect_stderr(io.StringIO()):
             kept = validate.validate_memory_prepared(make_run(plans=plans), ["mean", "stacked"])
         self.assertEqual(kept, ["stacked"])
@@ -96,9 +106,7 @@ class ValidateMemoryTests(unittest.TestCase):
     def test_mean_view_skipped_when_rounds_have_different_plan_counts(self):
         # The mean aligns rounds on plan boundaries, so every round needs the same number of plans.
         notices.take_notices()
-        plans = [{"plan_id": 1, "round": 2, "warmup": False, "end_ns": 5},
-                 {"plan_id": 2, "round": 2, "warmup": False, "end_ns": 6},
-                 {"plan_id": 3, "round": 3, "warmup": False, "end_ns": 9}]
+        plans = [make_plan(1, 2, 5), make_plan(2, 2, 6), make_plan(3, 3, 9)]
         with contextlib.redirect_stderr(io.StringIO()):
             kept = validate.validate_memory_prepared(make_run(plans=plans), ["mean", "stacked"])
         self.assertEqual(kept, ["stacked"])
@@ -106,10 +114,9 @@ class ValidateMemoryTests(unittest.TestCase):
 
     def test_measured_plan_without_curve_is_a_notice(self):
         notices.take_notices()
-        plans = [{"plan_id": 1, "query": "q1", "round": 1, "warmup": False, "end_ns": 5},
-                 {"plan_id": 2, "query": "q2", "round": 1, "warmup": False, "end_ns": 9}]
+        plans = [make_plan(1, 1, 5, query="q1"), make_plan(2, 1, 9, query="q2")]
         run = make_run(plans=plans)
-        del run["curves"]["plans"][2]
+        del run.plan_curves[2]
         with contextlib.redirect_stderr(io.StringIO()):
             kept = validate.validate_memory_prepared(run, ["stacked"])
         self.assertEqual(kept, ["stacked"])

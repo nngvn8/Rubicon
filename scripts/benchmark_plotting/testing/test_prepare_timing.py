@@ -6,14 +6,17 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from helpers.structures import TimingRun
 from pipelinesteps import prepare_timing as prep
 
 
 def make_run(role, values, scale=2, label=None, metric="total_response_time", rounds=None):
     samples = [{"round": i + 1, metric: value} for i, value in enumerate(values)]
-    return {"role": role, "label": label or role, "directory": Path(f"/x/{role}"),
-            "metadata": {"measured_rounds": rounds or len(values), "scale_factor": scale, "workers_per_cu": 1},
-            "queries": {"q1.pb": {"samples": samples, "failures": []}}}
+    return TimingRun(role=role, label=label or role, directory=Path(f"/x/{role}"),
+                     results_path=Path(f"/x/{role}/results.json"),
+                     benchmark={"setup": {"measured_rounds": rounds or len(values), "scale_factor": scale,
+                                          "workers_per_cu": 1}},
+                     queries={"q1.pb": {"samples": samples, "failures": []}})
 
 
 class PrepareTimingTests(unittest.TestCase):
@@ -59,7 +62,7 @@ class PrepareTimingTests(unittest.TestCase):
                    {"round": 2, "plan_duration": 1, "operator_work": 1},
                    {"round": 3, "plan_duration": 3, "operator_work": None}]
         run = make_run("baseline", [])
-        run["queries"]["q1.pb"]["samples"] = samples
+        run.queries["q1.pb"]["samples"] = samples
         panel = prep.prepare_duration_exceedance([run, run], {}, ["q1.pb"])[0][1]["panels"][0]
         self.assertEqual((panel["counts"], panel["totals"]), ([1], [2]))
 
@@ -85,7 +88,7 @@ class PrepareTimingTests(unittest.TestCase):
     def test_metric_relationships_use_own_plan_duration_and_shared_label_unit(self):
         # 0.2 s and 0.5 s fit both ms and s; the larger unit wins and is shared. Response time is 1.5 x plan duration.
         run = make_run("baseline", [])
-        run["queries"] = {query: {"samples": [{"round": 1, "plan_duration": duration,
+        run.queries = {query: {"samples": [{"round": 1, "plan_duration": duration,
                                                "total_response_time": 1.5 * duration}], "failures": []}
                           for query, duration in (("q1.pb", 0.2), ("q2.pb", 0.5))}
         timing = {"metrics": ["plan_duration", "total_response_time"]}

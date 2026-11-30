@@ -1,4 +1,12 @@
-"""Configuration: YAML file plus command-line flags in, one JSON-compatible dict out."""
+"""Configuration: YAML file plus command-line flags in, one JSON-compatible dict out.
+
+The settings have the shape of config.yaml, with every path absolute:
+    timing: baseline and comparison {directory, label}, metrics, queries, plots, queries_per_page,
+            change_queries_per_page, min_ci_n, bootstrap {resamples, confidence, seed},
+            cross_scale {metric, scaling_interval, color_limits, pairs [{baseline, comparison}]}, output_dir, name (optional)
+    memory: runs [directory], plots, color_limits, output_dir
+plot.py hands settings["timing"] or settings["memory"] to the steps; the runs they produce are in helpers/structures.py.
+"""
 import argparse
 import copy
 from pathlib import Path

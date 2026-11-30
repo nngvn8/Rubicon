@@ -6,15 +6,15 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from helpers.structures import OperatorSegment, PlanBar, Trace
 from pipelinesteps import render_memory
 
 
 class RenderMemorySmokeTests(unittest.TestCase):
     def test_trace_figure_draws_stacked_and_single(self):
-        trace = {"t": np.array([0.0, 1.0, 2.0]), "rss": np.array([1.0, 2.0, 3.0]),
-                 "allocation": np.array([0.0, 5.0, 5.0]),
-                 "estimate": np.array([0.0, 2.5, 5.0]), "plans": [("q1-1_1.pb", 0.0, 2.0, False)],
-                 "operators": [("q1-1_1.pb", 0.5, 1.5)]}
+        trace = Trace(t=np.array([0.0, 1.0, 2.0]), rss=np.array([1.0, 2.0, 3.0]),
+                      allocation=np.array([0.0, 5.0, 5.0]), estimate=np.array([0.0, 2.5, 5.0]),
+                      plans=[PlanBar("q1-1_1.pb", 0.0, 2.0, False)], operators=[OperatorSegment("q1-1_1.pb", 0.5, 1.5)])
         for stacked, axes in ((False, 2), (True, 4)):
             figure = render_memory.render_memory({"trace": trace, "title": "t", "stacked": stacked, "max_gap_s": 0.1})
             self.assertEqual(len(figure.axes), axes)

@@ -24,16 +24,15 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 logs="$(pwd)/benchmarking/logs/memtrack-batch-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$logs"
 
-# The label follows the plan set: pb_plans are the unmerged plans, plans the merged ones.
+# mat_merging follows the plan set: pb_plans are the unmerged plans, plans the merged ones.
 # A copy of the config carries it, so the shared benchmark_example.yaml stays untouched.
 case "$PLAN_SOURCE" in
-    pb_plans) merged=false; reason="Test late-no-gco plans with materialization outside joins (unmerged, data/pb_plans)" ;;
-    plans) merged=true; reason="Test late-no-gco plans with materialization merged into joins (data/plans)" ;;
+    pb_plans) merged=false ;;
+    plans) merged=true ;;
     *) echo "PLAN_SOURCE must be plans or pb_plans" >&2; exit 2 ;;
 esac
 config="$logs/benchmark.yaml"
-sed -E -e "s|^(  materialize_into_join: ).*|\1${merged}|" -e "s|^(  reason: ).*|\1\"${reason}\"|" \
-    experiments/configs/benchmark_example.yaml > "$config"
+sed -E -e "s|^(  into_join: ).*|\1${merged}|" experiments/configs/benchmark_example.yaml > "$config"
 # Keep console input open; the grouper exits when it receives EOF.
 mkfifo "$logs/grouper.stdin"
 exec 3<> "$logs/grouper.stdin"
