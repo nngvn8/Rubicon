@@ -367,6 +367,27 @@ def write_benchmark_results(benchmark_file: Path, results: Dict) -> None:
         json.dump(results, output_file, indent=2, sort_keys=True)
         output_file.write("\n")
 
+def write_plan_structure(pb_files: List[str], benchmark_dir: Path) -> Path:
+    """Write plan_structure.json: per plan file, item id -> operator name and dependency item ids."""
+    structure: Dict[str, Dict[str, Dict]] = {}
+    for pb_file in pb_files:
+        plan = QueryPlan.QueryPlan()
+        with open(pb_file, "rb") as f:
+            plan.ParseFromString(f.read())
+        structure[Path(pb_file).name] = {
+            str(item.itemId): {
+                "name": WorkItem.OperatorType.Name(item.operatorId),
+                "dependencies": list(item.dependsOn),
+            }
+            for item in sorted(plan.planitems, key=lambda item: item.itemId)
+        }
+    structure_file = benchmark_dir / "plan_structure.json"
+    with structure_file.open("w", encoding="utf-8") as output_file:
+        json.dump(structure, output_file, indent=2)
+        output_file.write("\n")
+    return structure_file
+
+
 def running_compute_unit(user="mschmidt") -> Dict:
     """Extract configuration from exactly one CU owned by mschmidt."""
     # Avoid a shell/grep subprocess matching its own search command; keep full command lines.
@@ -555,6 +576,9 @@ def main():
         benchmark_file = create_benchmark_file(
             workers_per_cu, scale_factor, args.runs, mat_merging, args.execution_mode
         )
+        if using_pb_files:
+            # Plans built in code via -q have no .pb file to describe.
+            write_plan_structure(query_list, benchmark_file.parent)
         # Run settings, written as metadata.benchmark to memory_summary.json and results.json: the scalar settings
         # grouped in setup, next to the query order and the configuration groups. results.json adds setup.plan_source.
         benchmark = {
