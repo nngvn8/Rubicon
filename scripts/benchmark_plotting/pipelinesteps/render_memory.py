@@ -22,13 +22,13 @@ CROSS_TITLES = {
 def render_memory(data: dict):
     # Top: RSS above baseline, allocation and estimate, in one panel or (stacked) one panel each; bottom: plans per query.
     trace, stacked = data["trace"], data["stacked"]
-    queries = list(dict.fromkeys(query for query, *_ in trace["plans"]))
+    queries = list(dict.fromkeys(bar.query for bar in trace.plans))
     lane_by_query = {query: lane for lane, query in enumerate(queries)}
-    series = [("CU RSS above session baseline", "C0", trace["rss"], "default"),
-              ("Allocation (requested capacity; outputs + temporaries, all plans)", "C3", trace["allocation"],
+    series = [("CU RSS above session baseline", "C0", trace.rss, "default"),
+              ("Allocation (requested capacity; outputs + temporaries, all plans)", "C3", trace.allocation,
                "steps-post"),
               ("Estimate (outputs ramp from alloc to final size; temporaries + frees as steps)", "C2",
-               trace["estimate"], "default")]
+               trace.estimate, "default")]
     present = [serie for serie in series if serie[2] is not None]
     panels = len(present) if stacked else 1
     figure, axes = plt.subplots(panels + 1, 1, sharex=True, figsize=(14, 4 + 2.5 * panels),
@@ -38,15 +38,15 @@ def render_memory(data: dict):
         extra.sharey(tops[0])
 
     # Break the curves where the sampling had a gap.
-    t = trace["t"]
+    t = trace.t
     cut = np.where(np.diff(t) > data["max_gap_s"])[0] + 1
     for index, (label, color, values, drawstyle) in enumerate(present):
         top = tops[index if stacked else 0]
-        if values is trace["rss"]:
+        if values is trace.rss:
             top.plot(np.insert(t, cut, np.nan), np.insert(values, cut, np.nan), color=color, linewidth=0.8,
                      label=label)
-            if "rss_band" in trace:
-                top.fill_between(t, *trace["rss_band"], color=color, alpha=0.15, label="RSS min to max over rounds")
+            if trace.rss_band is not None:
+                top.fill_between(t, *trace.rss_band, color=color, alpha=0.15, label="RSS min to max over rounds")
         else:
             top.plot(t, values, drawstyle=drawstyle, color=color, linewidth=0.8, label=label)
     for top in tops:
@@ -55,16 +55,16 @@ def render_memory(data: dict):
     tops[0].set_title(data["title"])
 
     # Lanes: one bar per plan (faded for warmup), black segments for operators.
-    for query, start, end, warmup in trace["plans"]:
+    for query, start, end, warmup in trace.plans:
         lane = lane_by_query[query]
         lanes.broken_barh([(start, end - start)], (lane - 0.35, 0.7), facecolors=f"C{lane % 10}",
                           alpha=0.3 if warmup else 0.7)
-    for query, start, end in trace["operators"]:
+    for query, start, end in trace.operators:
         if query in lane_by_query:
             lanes.plot([start, end], [lane_by_query[query]] * 2, color="black", linewidth=0.6, alpha=0.5)
     lanes.set_yticks(range(len(queries)), queries, fontsize=7)
     lanes.set(xlabel="Seconds", title="Plans by query; black segments: operators")
-    if not trace["plans"]:
+    if not trace.plans:
         lanes.text(0.5, 0.5, "No completed plan intervals", transform=lanes.transAxes, ha="center")
     figure.tight_layout()
     return figure

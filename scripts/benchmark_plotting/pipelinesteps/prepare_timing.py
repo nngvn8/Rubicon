@@ -8,17 +8,18 @@ import pandas as pd
 
 from helpers.metrics import METRICS
 from helpers.naming import natural_key
+from helpers.structures import TimingRun
 
 DURATION_UNITS = ((1e-12, "ps"), (1e-9, "ns"), (1e-6, "µs"), (1e-3, "ms"), (1, "s"), (1e3, "ks"))
 
 
-def timing_series(run: dict, query: str, metric: str) -> pd.Series:
+def timing_series(run: TimingRun, query: str, metric: str) -> pd.Series:
     # Observations of one query and metric, indexed by round, NaN where the metric is null.
-    samples = run["queries"][query]["samples"]
+    samples = run.queries[query]["samples"]
     return pd.Series({sample["round"]: sample.get(metric) for sample in samples}, dtype=float).sort_index()
 
 
-def median_of(run: dict, query: str, metric: str) -> float:
+def median_of(run: TimingRun, query: str, metric: str) -> float:
     return timing_series(run, query, metric).dropna().median()
 
 
@@ -29,10 +30,10 @@ def percent_change(baseline: float, comparison: float) -> float:
     return 100 * (comparison / baseline - 1)
 
 
-def select_queries(runs: list[dict], timing: dict) -> list[str]:
+def select_queries(runs: list[TimingRun], timing: dict) -> list[str]:
     # Requested queries (or all of them) in natural order.
     requested = timing.get("queries")
-    return sorted(requested or runs[0]["queries"], key=natural_key)
+    return sorted(requested or runs[0].queries, key=natural_key)
 
 
 def paginate(queries: list[str], size: int) -> list[list[str]]:
@@ -40,47 +41,41 @@ def paginate(queries: list[str], size: int) -> list[list[str]]:
     return [queries[start:start + size] for start in range(0, len(queries), size)]
 
 
-def observation_counts(runs: list[dict], names: list[str], queries: list[str], metrics: list[str]) -> list[dict]:
+def observation_counts(runs: list[TimingRun], names: list[str], queries: list[str], metrics: list[str]) -> list[dict]:
     # One row per run, query and metric: observation count, expected count and median.
     rows = []
     for run, name in zip(runs, names):
         for query in queries:
             for metric in metrics:
                 observed = timing_series(run, query, metric).dropna()
-                rows.append({"name": name, "role": run["role"], "query": query, "metric": metric,
-                             "n": len(observed), "expected": run["metadata"]["measured_rounds"],
+                rows.append({"name": name, "role": run.role, "query": query, "metric": metric,
+                             "n": len(observed), "expected": run.measured_rounds,
                              "median": observed.median()})
     return rows
 
 
-def run_descriptions(runs: list[dict]) -> list[str]:
-    # Two caption lines per run: recorded settings, then the input directory.
+def run_descriptions(runs: list[TimingRun]) -> list[str]:
+    # Two caption lines per run: recorded settings, then the input directory (= session id).
     lines = []
     for run in runs:
-        metadata = run["metadata"]
-        settings = {key: value for key, value in metadata.items()
-                    if key not in ("created_at", "query_order", "config_file", "experiment")}
-        experiment = metadata.get("experiment")
-        if isinstance(experiment, dict):
-            experiment = {key: value for key, value in experiment.items() if key not in ("notes", "reason")}
-        if experiment:
-            settings["experiment"] = experiment
+        settings = {key: value for key, value in run.settings.items()
+                    if key not in ("session_id", "created_at", "query_order")}
         encoded = "; ".join(f"{key}={json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(',', ':'))}"
                             for key, value in sorted(settings.items()))
-        lines.append(f"{run['role'].capitalize()} ({run['label']}): {encoded}")
-        lines.append(f"Input: {run['directory'].name}")
+        lines.append(f"{run.role.capitalize()} ({run.label}): {encoded}")
+        lines.append(f"Input: {run.directory.name}")
     return lines
 
 
-def pair_caption(runs: list[dict], batch_name: str) -> list[str]:
+def pair_caption(runs: list[TimingRun], batch_name: str) -> list[str]:
     return [f"Batch: {batch_name} | Configuration from input metadata; full details: manifest.json"] + run_descriptions(runs)
 
 
-def cross_scale_caption(runs: list[dict], batch_name: str) -> list[str]:
+def cross_scale_caption(runs: list[TimingRun], batch_name: str) -> list[str]:
     # One block per scale factor after the batch line.
     lines = [f"Batch: {batch_name} | Cross-scale comparison; full inputs and settings: manifest.json"]
     for baseline, comparison in zip(runs[::2], runs[1::2]):
-        lines.append(f"Scale factor {baseline['metadata']['scale_factor']}")
+        lines.append(f"Scale factor {baseline.scale_factor}")
         lines.extend(run_descriptions([baseline, comparison]))
     return lines
 
@@ -119,7 +114,7 @@ def bootstrap_change(baseline: np.ndarray, comparison: np.ndarray, bootstrap: di
     return result
 
 
-def prepare_change_ci(runs: list[dict], timing: dict, queries: list[str]) -> list[tuple[str, dict]]:
+def prepare_change_ci(runs: list[TimingRun], timing: dict, queries: list[str]) -> list[tuple[str, dict]]:
     baseline, comparison = runs
     bootstrap = timing["bootstrap"]
     pages = []
@@ -137,13 +132,13 @@ def prepare_change_ci(runs: list[dict], timing: dict, queries: list[str]) -> lis
         # One figure per page of queries.
         for number, page in enumerate(paginate(queries, timing["change_queries_per_page"]), 1):
             pages.append((f"change_ci/{metric}_{number:02d}.png", {
-                "title": f'{METRICS[metric]["label"]}: {comparison["label"]} vs {baseline["label"]}',
+                "title": f'{METRICS[metric]["label"]}: {comparison.label} vs {baseline.label}',
                 "queries": page, "table": table.loc[page],
                 "confidence": bootstrap["confidence"], "resamples": bootstrap["resamples"]}))
     return pages
 
 
-def prepare_rounds(runs: list[dict], timing: dict, queries: list[str]) -> list[tuple[str, dict]]:
+def prepare_rounds(runs: list[TimingRun], timing: dict, queries: list[str]) -> list[tuple[str, dict]]:
     pages = []
     for metric in timing["metrics"]:
         for number, page in enumerate(paginate(queries, timing["queries_per_page"]), 1):
@@ -154,24 +149,24 @@ def prepare_rounds(runs: list[dict], timing: dict, queries: list[str]) -> list[t
                 for run in runs:
                     # Every measured round, with gaps for failures; changes relative to the baseline median.
                     observed = timing_series(run, query, metric).dropna()
-                    rounds = list(range(1, run["metadata"]["measured_rounds"] + 1))
+                    rounds = list(range(1, run.measured_rounds + 1))
                     complete = timing_series(run, query, metric).reindex(rounds)
-                    series.append({"label": run["label"], "n": len(observed), "rounds": rounds,
+                    series.append({"label": run.label, "n": len(observed), "rounds": rounds,
                                    "percent": (100 * (complete / reference - 1)).to_numpy(),
                                    "median_percent": 100 * (observed.median() / reference - 1) if len(observed) else float("nan")})
-                panels.append({"query": query, "reference": reference, "baseline_label": runs[0]["label"], "series": series})
+                panels.append({"query": query, "reference": reference, "baseline_label": runs[0].label, "series": series})
             pages.append((f"rounds/{metric}_{number:02d}.png", {
-                "title": f'{METRICS[metric]["label"]} · rounds · {runs[0]["label"]} vs {runs[1]["label"]}',
+                "title": f'{METRICS[metric]["label"]} · rounds · {runs[0].label} vs {runs[1].label}',
                 "panels": panels}))
     return pages
 
 
-def prepare_metric_comparison(runs: list[dict], timing: dict, queries: list[str]) -> list[tuple[str, dict]]:
+def prepare_metric_comparison(runs: list[TimingRun], timing: dict, queries: list[str]) -> list[tuple[str, dict]]:
     # Percent change of medians for every metric and query.
     percent = {metric: np.array([percent_change(median_of(runs[0], query, metric), median_of(runs[1], query, metric))
                                  for query in queries]) for metric in timing["metrics"]}
     return [("metric_comparison.png", {"queries": queries, "metrics": timing["metrics"], "percent": percent,
-                                       "baseline_label": runs[0]["label"], "comparison_label": runs[1]["label"]})]
+                                       "baseline_label": runs[0].label, "comparison_label": runs[1].label})]
 
 
 def duration_label_scale(durations) -> tuple[float, str]:
@@ -196,7 +191,7 @@ def duration_label(seconds: float, scale: float, unit: str) -> str:
     return f"{rounded:.{decimals}f} {unit}"
 
 
-def prepare_metric_relationships(runs: list[dict], timing: dict, queries: list[str]) -> list[tuple[str, dict]]:
+def prepare_metric_relationships(runs: list[TimingRun], timing: dict, queries: list[str]) -> list[tuple[str, dict]]:
     # Median plan duration per run and query is the reference of each panel.
     references = [[median_of(run, query, "plan_duration") for query in queries] for run in runs]
     scale, unit = duration_label_scale([value for row in references for value in row])
@@ -210,11 +205,11 @@ def prepare_metric_relationships(runs: list[dict], timing: dict, queries: list[s
                 for query, reference in zip(queries, reference_row)])
         labels = [f'{query.removesuffix(".pb")} · {duration_label(reference, scale, unit)}'
                   for query, reference in zip(queries, reference_row)]
-        panels.append({"title": run["label"], "labels": labels, "positions": positions})
+        panels.append({"title": run.label, "labels": labels, "positions": positions})
     return [("metric_relationships.png", {"metrics": timing["metrics"], "panels": panels})]
 
 
-def prepare_duration_exceedance(runs: list[dict], timing: dict, queries: list[str]) -> list[tuple[str, dict]]:
+def prepare_duration_exceedance(runs: list[TimingRun], timing: dict, queries: list[str]) -> list[tuple[str, dict]]:
     panels = []
     for run in runs:
         # Rounds where plan duration is strictly above operator work, among rounds with both metrics.
@@ -224,15 +219,15 @@ def prepare_duration_exceedance(runs: list[dict], timing: dict, queries: list[st
                                 timing_series(run, query, "operator_work").rename("work")], axis=1).dropna()
             counts.append(int((paired["duration"] > paired["work"]).sum()))
             totals.append(len(paired))
-        panels.append({"title": run["label"], "counts": counts, "totals": totals})
+        panels.append({"title": run.label, "counts": counts, "totals": totals})
     return [("duration_exceedance.png", {"queries": queries, "panels": panels})]
 
 
-def prepare_cross_scale(runs: list[dict], timing: dict, queries: list[str]) -> list[tuple[str, dict]]:
+def prepare_cross_scale(runs: list[TimingRun], timing: dict, queries: list[str]) -> list[tuple[str, dict]]:
     # Pairs by scale factor, in ascending order.
     section = timing["cross_scale"]
     metric = section["metric"]
-    pairs = {baseline["metadata"]["scale_factor"]: (baseline, comparison)
+    pairs = {baseline.scale_factor: (baseline, comparison)
              for baseline, comparison in zip(runs[::2], runs[1::2])}
     pairs = dict(sorted(pairs.items()))
     scales = list(pairs)
@@ -254,11 +249,11 @@ def prepare_cross_scale(runs: list[dict], timing: dict, queries: list[str]) -> l
         ratios.append(np.array(row))
 
     first_baseline, first_comparison = pairs[scales[0]]
-    labels = [first_baseline["label"], first_comparison["label"]]
+    labels = [first_baseline.label, first_comparison.label]
     heat_title = "Effect of merging" if [label.lower() for label in labels] == ["unmerged", "merged"] \
         else f"{labels[1]} vs {labels[0]}"
     return [("cross_scale.png", {
         "queries": queries, "scales": scales, "heat": heat, "heat_title": heat_title, "labels": labels,
         "ratios": ratios, "interval": [low, high], "color_limits": section.get("color_limits", [-20, 20]),
-        "metric": metric, "mode": first_baseline["metadata"].get("execution_mode", "execution mode not recorded"),
-        "workers": first_baseline["metadata"]["workers_per_cu"]})]
+        "metric": metric, "mode": first_baseline.execution_mode or "execution mode not recorded",
+        "workers": first_baseline.workers_per_cu})]

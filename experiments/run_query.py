@@ -1,6 +1,5 @@
 import argparse
 import json
-import platform
 import re
 import statistics
 import signal
@@ -45,12 +44,11 @@ PLAN_SOURCES = {
     "pb_plans": REPOSITORY_ROOT / "data" / "pb_plans",
 }
 # Metadata for the prebuilt plans; these values do not transform the plans.
-DEFAULT_OPTIMIZATION = {
+DEFAULT_OPTIMIZER_CONFIG = {
     "mat_type": "lateMatHybrid",
     "gco": True,
     "merge_sort": True,
     "semi_joins": False,
-    "materialize_into_join": False,
 }
 
 DEFAULT_BENCHMARK_CONFIG = Path(__file__).resolve().parent / "configs" / "benchmark_example.yaml"
@@ -263,40 +261,40 @@ def natural_sort_key(path: Path) -> List[object]:
     return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", path.name)]
 
 
-def normalize_variant_value(value: object) -> bool | int | float | str:
-    """Keep variant metadata scalar, so it is stable in JSON and path names."""
+def normalize_mat_merging_value(value: object) -> bool | int | float | str:
+    """Keep mat_merging values scalar, so they are stable in JSON and path names."""
     if isinstance(value, (bool, int, float, str)):
         return value
-    raise ValueError(f"variant values must be scalar, got {type(value).__name__}")
+    raise ValueError(f"mat_merging values must be scalar, got {type(value).__name__}")
 
 
-def parse_variant_assignments(assignments: List[str]) -> Dict[str, bool | int | float | str]:
-    """Parse repeatable key=value CLI variant overrides."""
-    variants: Dict[str, bool | int | float | str] = {}
+def parse_mat_merging_assignments(assignments: List[str]) -> Dict[str, bool | int | float | str]:
+    """Parse repeatable key=value CLI mat_merging overrides."""
+    mat_merging: Dict[str, bool | int | float | str] = {}
     for assignment in assignments:
         if "=" not in assignment:
-            raise ValueError(f"invalid variant {assignment!r}; expected key=value")
+            raise ValueError(f"invalid mat_merging {assignment!r}; expected key=value")
         key, raw_value = assignment.split("=", 1)
         if not key:
-            raise ValueError("variant key must not be empty")
+            raise ValueError("mat_merging key must not be empty")
         try:
             value = yaml.safe_load(raw_value)
         except yaml.YAMLError as error:
-            raise ValueError(f"invalid variant value for {key!r}: {error}") from error
-        variants[key] = normalize_variant_value(value)
-    return variants
+            raise ValueError(f"invalid mat_merging value for {key!r}: {error}") from error
+        mat_merging[key] = normalize_mat_merging_value(value)
+    return mat_merging
 
 
-def variant_slug(variant: Dict[str, bool | int | float | str]) -> str:
-    """Create a deterministic filesystem-friendly category for a variant map."""
-    if not variant:
+def mat_merging_slug(mat_merging: Dict[str, bool | int | float | str]) -> str:
+    """Create a deterministic filesystem-friendly category for an mat_merging map."""
+    if not mat_merging:
         return "default"
 
     def slugify(value: object) -> str:
         return re.sub(r"[^a-zA-Z0-9._-]+", "-", str(value).lower()).strip("-") or "empty"
 
     return "__".join(
-        f"{slugify(key)}={slugify(value)}" for key, value in sorted(variant.items())
+        f"{slugify(key)}={slugify(value)}" for key, value in sorted(mat_merging.items())
     )
 
 
@@ -313,7 +311,7 @@ def load_benchmark_config(config_path: Optional[str]) -> Dict:
         raise ValueError(f"could not read config {path}: {error}") from error
     if not isinstance(config, dict):
         raise ValueError("benchmark config must contain a YAML mapping")
-    for key in ("benchmark", "variant", "experiment", "optimization", "compilation"):
+    for key in ("benchmark", "mat_merging", "optimizer_config", "compilation"):
         if key in config and not isinstance(config[key], dict):
             raise ValueError(f"config field {key!r} must be a mapping")
     for key in ("optimization_level", "log_level"):
@@ -326,24 +324,26 @@ def load_benchmark_config(config_path: Optional[str]) -> Dict:
     mode = config.get("benchmark", {}).get("execution_mode", "sequential")
     if mode not in ("sequential", "concurrent"):
         raise ValueError("benchmark execution_mode must be sequential or concurrent")
-    optimization = {**DEFAULT_OPTIMIZATION, **config.get("optimization", {})}
-    if optimization["mat_type"] not in ("std", "lateMat", "lateMatHybrid"):
-        raise ValueError("optimization mat_type must be std, lateMat, or lateMatHybrid")
-    for key, value in optimization.items():
+    if not isinstance(config.get("benchmark", {}).get("cu_restarted_between_runs", False), bool):
+        raise ValueError("benchmark cu_restarted_between_runs must be a boolean")
+    optimizer_config = {**DEFAULT_OPTIMIZER_CONFIG, **config.get("optimizer_config", {})}
+    if optimizer_config["mat_type"] not in ("std", "lateMat", "lateMatHybrid"):
+        raise ValueError("optimizer_config mat_type must be std, lateMat, or lateMatHybrid")
+    for key, value in optimizer_config.items():
         if key != "mat_type" and not isinstance(value, bool):
-            raise ValueError(f"optimization field {key!r} must be a boolean")
+            raise ValueError(f"optimizer_config field {key!r} must be a boolean")
     ################## Data Validation END ####################
-    config["optimization"] = optimization
-    if "variant" in config:
-        config["variant"] = {
-            str(key): normalize_variant_value(value)
-            for key, value in config["variant"].items()
+    config["optimizer_config"] = optimizer_config
+    if "mat_merging" in config:
+        config["mat_merging"] = {
+            str(key): normalize_mat_merging_value(value)
+            for key, value in config["mat_merging"].items()
         }
     return config
 
 
 def create_benchmark_file(
-    workers: int, scale_factor: int, runs: int, variant: Dict[str, bool | int | float | str],
+    workers: int, scale_factor: int, runs: int, mat_merging: Dict[str, bool | int | float | str],
     execution_mode: str,
 ) -> Path:
     """Create a unique benchmark directory without using randomized plan ids."""
@@ -351,7 +351,7 @@ def create_benchmark_file(
     if execution_mode not in ("concurrent", "sequential"):
         raise ValueError("execution_mode must be sequential or concurrent")
     run_name = f"{timestamp}_sf-{scale_factor}_runs-{runs}_workers-{workers}"
-    mode_dir = BENCHMARK_ROOT / variant_slug(variant) / execution_mode
+    mode_dir = BENCHMARK_ROOT / mat_merging_slug(mat_merging) / execution_mode
     benchmark_dir = mode_dir / run_name
     suffix = 1
     while benchmark_dir.exists():
@@ -460,11 +460,11 @@ def main():
         help="Named repository plan directory (default: %(default)s).",
     )
     parser.add_argument(
-        "--variant",
+        "--mat-merging",
         action="append",
         default=[],
         metavar="KEY=VALUE",
-        help="Override or add experiment variant metadata; repeatable.",
+        help="Override or add operator merging metadata; repeatable.",
     )
     parser.add_argument(
         "--runs",
@@ -505,8 +505,8 @@ def main():
     if args.memtrack and not args.write_benchmark_results:
         parser.error("--memtrack requires --write-benchmark-results")
     try:
-        variant = dict(benchmark_config.get("variant", {}))
-        variant.update(parse_variant_assignments(args.variant))
+        mat_merging = dict(benchmark_config.get("mat_merging", {}))
+        mat_merging.update(parse_mat_merging_assignments(args.mat_merging))
     except ValueError as error:
         parser.error(str(error))
 
@@ -550,10 +550,29 @@ def main():
     benchmark_results: Dict[str, Dict] = {}
     round_results: List[Dict] = []
     benchmark_file: Optional[Path] = None
+    benchmark: Dict = {}
     if write_benchmark_results_enabled:
         benchmark_file = create_benchmark_file(
-            workers_per_cu, scale_factor, args.runs, variant, args.execution_mode
+            workers_per_cu, scale_factor, args.runs, mat_merging, args.execution_mode
         )
+        # Run settings, written as metadata.benchmark to memory_summary.json and results.json: the scalar settings
+        # grouped in setup, next to the query order and the configuration groups. results.json adds setup.plan_source.
+        benchmark = {
+            "setup": {
+                "session_id": benchmark_file.parent.name,
+                "created_at": None,  # completion time, set before the files are written
+                "workers_per_cu": workers_per_cu,
+                "scale_factor": scale_factor,
+                "warmup_rounds": args.warmup_runs,
+                "measured_rounds": args.runs,
+                "execution_mode": args.execution_mode,
+                "cu_restarted_between_runs": benchmark_defaults.get("cu_restarted_between_runs", False),
+            },
+            "query_order": [Path(query).name for query in query_list],
+            "optimizer_config": benchmark_config.get("optimizer_config", dict(DEFAULT_OPTIMIZER_CONFIG)),
+            "compilation": benchmark_config.get("compilation", {}),
+            "mat_merging": mat_merging,
+        }
 
     # Configure the ComputeUnit once. This keeps discovery and configuration
     # out of every measured execution.
@@ -570,16 +589,10 @@ def main():
         if args.memtrack:
             assert benchmark_file is not None
             # Write measurements next to this session's timing JSON for later plotting.
-            memory = MemorySession(args.cu_pid, benchmark_file.parent,
+            # The benchmark block preserves context even if an exception prevents results.json from being written.
+            memory = MemorySession(args.cu_pid, benchmark_file.parent, benchmark=benchmark,
                 interval_ms=args.memory_interval_ms,
                 baseline_ms=args.memory_baseline_ms, tail_ms=args.memory_tail_ms)
-            # Preserve context even if an exception prevents results.json from being written.
-            memory.metadata['benchmark'] = {
-                'execution_mode': args.execution_mode, 'scale_factor': scale_factor,
-                'workers_per_cu': workers_per_cu, 'warmup_rounds': args.warmup_runs,
-                'measured_rounds': args.runs, 'variant': variant, 'config_file': args.config,
-                'query_order': [Path(query).name for query in query_list],
-            }
             # Ensure SIGTERM also passes through the collector's cleanup path.
             def terminate_benchmark(signum, frame):
                 raise KeyboardInterrupt('benchmark terminated')
@@ -721,6 +734,9 @@ def main():
 
     finally:
         try:
+            if benchmark:
+                # One completion time for both files; MemorySession writes this same dict.
+                benchmark["setup"]["created_at"] = datetime.now(timezone.utc).isoformat()
             if memory:
                 error = sys.exc_info()[1]
                 # Keep partial numeric artifacts on errors, then let the original error propagate.
@@ -735,24 +751,10 @@ def main():
     if write_benchmark_results_enabled:
         assert benchmark_file is not None
         results = {
-            "metadata": {
-                "created_at": datetime.now(timezone.utc).isoformat(),
-                "host": platform.node(),
-                "compute_unit": cu_settings,
-                "workers_per_cu": workers_per_cu,
-                "scale_factor": scale_factor,
-                "warmup_rounds": args.warmup_runs,
-                "measured_rounds": args.runs,
-                "cu_restarted_between_runs": False,
-                "plan_source": args.f if args.f else args.plan_source,
-                "query_order": [Path(query).name for query in query_list],
-                "execution_mode": args.execution_mode,
-                "optimization": benchmark_config.get("optimization", dict(DEFAULT_OPTIMIZATION)),
-                "compilation": benchmark_config.get("compilation", {}),
-                "variant": variant,
-                "experiment": benchmark_config.get("experiment", {}),
-                "config_file": args.config,
-            },
+            "metadata": {"benchmark": {
+                **benchmark,
+                "setup": {**benchmark["setup"], "plan_source": args.f if args.f else args.plan_source},
+            }},
             "rounds": round_results,
             "queries": benchmark_results,
         }

@@ -73,8 +73,9 @@ class ProcAndSamplerTests(unittest.TestCase):
                     collect_samples(123, 0.001, str(Path(tmp) / 'samples.csv'), stop, pipe)
                 if scenario == 'ok':
                     self.assertEqual([m['type'] for m in messages], ['ready', 'stopped'])
-                    self.assertEqual(messages[-1]['sample_count'], 1)
-                    self.assertEqual(load_samples(Path(tmp) / 'samples.csv')[0]['rss_bytes'], MIB)
+                    samples = load_samples(Path(tmp) / 'samples.csv')
+                    self.assertEqual(len(samples), 1)
+                    self.assertEqual(samples[0]['rss_bytes'], MIB)
                 else:
                     self.assertEqual(messages[-1]['type'], 'error')
                     self.assertIn('denied' if scenario == 'permission' else 'reused', messages[-1]['error'])
@@ -101,8 +102,8 @@ class ProcAndSamplerTests(unittest.TestCase):
                 'timestamp_ns,rss_bytes\n0,1\n10000000,1\n500000000,1\n')
             session.finish()
             summary = json.loads((Path(tmp) / 'memory_summary.json').read_text())
-            self.assertEqual(len(summary['metadata']['warnings']), 1)
-            self.assertEqual(summary['metadata']['max_sample_interval_ms'], 490)
+            self.assertEqual(len(summary['metadata']['memory']['warnings']), 1)
+            self.assertEqual(summary['metadata']['memory']['max_sample_interval_ms'], 490)
 
     def test_live_sampler_detects_resident_growth_and_stops(self):
         code = ('import sys\nprint("ready", flush=True)\nsys.stdin.readline()\n'
@@ -242,7 +243,8 @@ class RunnerIntegrationTests(unittest.TestCase):
             plan.planitems.add(itemId=number)
             (plans / f'q{number}.pb').write_bytes(plan.SerializeToString())
         config = root / 'config.yaml'
-        config.write_text('benchmark:\n  runs: 2\n  warmup_runs: 1\n')
+        config.write_text('benchmark:\n  runs: 2\n  warmup_runs: 1\n  cu_restarted_between_runs: true\n'
+                          'mat_merging:\n  into_join: true\n')
         argv = ['run_query.py', '--config', str(config), '-f', str(plans), '--execution-mode', mode]
         memlog = root / 'memtrack.bin'
         if enabled:
@@ -287,14 +289,34 @@ class RunnerIntegrationTests(unittest.TestCase):
                 self.assertEqual(sum(w['warmup'] for w in plans), 2)
                 self.assertEqual([w['round'] for w in plans], [1, 1, 1, 1, 2, 2])
                 self.assertTrue(all(w['rss'] for w in plans))
-                self.assertEqual(memory['metadata']['errors'], [])
+                self.assertEqual(memory['metadata']['memory']['errors'], [])
                 self.assertTrue((path.parent / 'memtrack_events.csv').exists())
                 self.assertEqual(memory['operator_tracking']['events_dropped'], 0)
                 self.assertTrue(memory['operator_tracking']['operators'])
                 # one flush after each of the 3 rounds, one more in finish()
                 self.assertEqual(FakeClient.instances[-1].flushes, 4)
                 self.assertEqual(len(result['queries']['q1.pb']['samples']), 2)
-                self.assertGreater(memory['metadata']['baseline_sample_count'], 1)
+                self.assertGreater(memory['metadata']['memory']['baseline_sample_count'], 1)
+
+                # results.json carries the shared benchmark block plus setup.plan_source.
+                benchmark = result['metadata']['benchmark']
+                shared = memory['metadata']['benchmark']
+                self.assertEqual(list(result['metadata']), ['benchmark'])
+                groups = ['setup', 'query_order', 'optimizer_config', 'compilation', 'mat_merging']
+                self.assertEqual(list(shared), groups)
+                self.assertEqual(list(benchmark), sorted(groups))
+                self.assertNotIn('query_order', shared['setup'])
+                self.assertEqual(set(benchmark['setup']) - set(shared['setup']), {'plan_source'})
+                self.assertEqual(shared['setup'], {key: value for key, value in benchmark['setup'].items()
+                                                   if key in shared['setup']})
+
+                # Setup records the session, its completion time and the configured restart flag.
+                self.assertEqual(shared['setup']['session_id'], path.parent.name)
+                self.assertIsNotNone(shared['setup']['created_at'])
+                self.assertTrue(shared['setup']['cu_restarted_between_runs'])
+                self.assertEqual(shared['mat_merging'], {'into_join': True})
+                self.assertNotIn('materialize_into_join', shared['optimizer_config'])
+                self.assertEqual(path.parent.parent.parent.name, 'into_join=true')
                 # A separate benchmark_plotting invocation renders these artifacts.
                 self.assertFalse((path.parent / 'memory.png').exists())
                 self.assertNotIn('plot', result['memory'])
@@ -350,7 +372,7 @@ class RunnerIntegrationTests(unittest.TestCase):
             session = sessions[0]
             self.assertFalse(session.process.is_alive())
             document = json.loads((session.directory / 'memory_summary.json').read_text())
-            self.assertIn('KeyboardInterrupt', document['metadata']['benchmark_error'])
+            self.assertIn('KeyboardInterrupt', document['metadata']['memory']['benchmark_error'])
             self.assertTrue(FakeClient.instances[-1].disconnected)
 
 

@@ -37,7 +37,7 @@ def collect_samples(pid, interval, path, stop, pipe):
         identity = process_identity(pid)  # start time pins the sampled process
         read_rss(pid)  # fail before announcing readiness if the file cannot be read
 
-        cpu_start, wall_start = time.process_time(), time.perf_counter()
+        cpu_start = time.process_time()
         count, read_total_ns, read_max_ns = 0, 0, 0
 
         # line buffering flushes every complete row, so a crash keeps the partial trace
@@ -62,7 +62,7 @@ def collect_samples(pid, interval, path, stop, pipe):
                 read_max_ns = max(read_max_ns, end - start)
 
                 if count == 1:
-                    pipe.send({'type': 'ready', 'pid_start_ticks': identity})  # unblocks MemorySession.start()
+                    pipe.send({'type': 'ready'})  # unblocks MemorySession.start()
 
                 if stop.is_set():
                     break  # the final sample brackets the last interval
@@ -75,10 +75,9 @@ def collect_samples(pid, interval, path, stop, pipe):
 
                 stop.wait(max(0, deadline - now))  # an Event wait allows a prompt shutdown
 
-        pipe.send({'type': 'stopped', 'sample_count': count,
+        pipe.send({'type': 'stopped',
                    'mean_read_ms': read_total_ns / count / 1e6, 'max_read_ms': read_max_ns / 1e6,
-                   'collector_cpu_seconds': time.process_time() - cpu_start,
-                   'collector_wall_seconds': time.perf_counter() - wall_start})
+                   'collector_cpu_seconds': time.process_time() - cpu_start})
 
     except Exception as error:
         # report to the parent instead of leaving a silently truncated trace

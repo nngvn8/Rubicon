@@ -640,7 +640,7 @@ experiments/
     memtrack.py               NEW: read events, derive per-operator numbers and per-plan timeline
   tests/
     test_memtrack.py          NEW: synthetic event streams (peak, integral, free-to-zero, dropped)
-benchmarking/data/<variant>/<mode>/<run>/
+benchmarking/data/<mat_merging>/<mode>/<run>/
   results.json                unchanged (+ existing results['memory'] pointer)
   memory_summary.json         + "operator_tracking"
   memory_samples.csv          existing RSS samples

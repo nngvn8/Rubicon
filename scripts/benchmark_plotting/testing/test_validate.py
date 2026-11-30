@@ -7,14 +7,17 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from helpers import notices
+from helpers.structures import TimingRun
 from pipelinesteps import validate
 
 
-def make_run(role, queries=("q1.pb",), scale=2, rounds=2, **metadata):
+def make_run(role, queries=("q1.pb",), scale=2, rounds=2, mat_merging=None, **setup):
     samples = [{"round": 1, "total_response_time": 1.0}, {"round": 2, "total_response_time": 2.0}]
-    return {"role": role, "label": role, "directory": Path(f"/x/{role}"), "results_path": Path(f"/x/{role}/results.json"),
-            "metadata": {"workers_per_cu": 1, "scale_factor": scale, "measured_rounds": rounds, **metadata},
-            "queries": {query: {"samples": list(samples), "failures": []} for query in queries}}
+    setup = {"session_id": role, "created_at": f"{role}-{scale}", "workers_per_cu": 1, "scale_factor": scale,
+             "measured_rounds": rounds, **setup}
+    return TimingRun(role=role, label=role, directory=Path(f"/x/{role}"), results_path=Path(f"/x/{role}/results.json"),
+                     benchmark={"setup": setup, "mat_merging": mat_merging or {}},
+                     queries={query: {"samples": list(samples), "failures": []} for query in queries})
 
 
 TIMING = {"baseline": {"label": "A"}, "comparison": {"label": "B"}, "metrics": ["total_response_time"]}
@@ -29,19 +32,19 @@ class ValidateLoadedTests(unittest.TestCase):
 
     def test_missing_structure_raises(self):
         broken = make_run("baseline")
-        broken["queries"] = None
+        broken.queries = None
         with self.assertRaises(ValueError):
             self.check(broken, make_run("comparison"))
 
     def test_duplicate_round_raises(self):
         broken = make_run("baseline")
-        broken["queries"]["q1.pb"]["samples"][1]["round"] = 1
+        broken.queries["q1.pb"]["samples"][1]["round"] = 1
         with self.assertRaises(ValueError):
             self.check(broken, make_run("comparison"))
 
     def test_negative_value_raises(self):
         broken = make_run("baseline")
-        broken["queries"]["q1.pb"]["samples"][0]["total_response_time"] = -1
+        broken.queries["q1.pb"]["samples"][0]["total_response_time"] = -1
         with self.assertRaises(ValueError):
             self.check(broken, make_run("comparison"))
 
@@ -63,7 +66,7 @@ class ValidateLoadedTests(unittest.TestCase):
 
     def test_same_directory_raises(self):
         comparison = make_run("comparison")
-        comparison["directory"] = Path("/x/baseline")
+        comparison.directory = Path("/x/baseline")
         with self.assertRaises(ValueError):
             self.check(make_run("baseline"), comparison)
 
@@ -78,12 +81,13 @@ class ValidateLoadedTests(unittest.TestCase):
             validate.validate_loaded(runs, timing, "cross_scale")
 
     def test_cross_scale_settings_drift_across_scales_raises(self):
-        # The variant may differ inside a pair (notice); any other setting must match across scale factors.
-        def runs(host_at_50):
-            return [make_run("baseline", scale=2, host="a", variant=False),
-                    make_run("comparison", scale=2, host="a", variant=True),
-                    make_run("baseline", scale=50, host=host_at_50, variant=False),
-                    make_run("comparison", scale=50, host=host_at_50, variant=True)]
+        # mat_merging may differ inside a pair (notice); any other setting must match across scale factors.
+        # The session id and creation time always differ and are ignored.
+        def runs(source_at_50):
+            return [make_run("baseline", scale=2, plan_source="a", mat_merging={"into_join": False}),
+                    make_run("comparison", scale=2, plan_source="a", mat_merging={"into_join": True}),
+                    make_run("baseline", scale=50, plan_source=source_at_50, mat_merging={"into_join": False}),
+                    make_run("comparison", scale=50, plan_source=source_at_50, mat_merging={"into_join": True})]
         timing = {**TIMING, "cross_scale": {"scaling_interval": [2, 50]}}
         with contextlib.redirect_stderr(io.StringIO()):
             validate.validate_loaded(runs("a"), timing, "cross_scale")
@@ -103,7 +107,7 @@ class NoticeTests(unittest.TestCase):
     def test_metadata_difference_is_a_notice_not_an_error(self):
         notices.take_notices()
         with contextlib.redirect_stderr(io.StringIO()):
-            validate.check_pair(make_run("baseline", host="a"), make_run("comparison", host="b"))
+            validate.check_pair(make_run("baseline", plan_source="a"), make_run("comparison", plan_source="b"))
         self.assertEqual(len(notices.take_notices()), 1)
 
     def test_prepared_checks_report_counts_zero_median_and_few_observations(self):

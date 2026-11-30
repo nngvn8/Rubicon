@@ -8,6 +8,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import plot
+from helpers.structures import TimingRun
 from pipelinesteps import render_timing
 
 
@@ -25,9 +26,10 @@ class RenderTimingSmokeTests(unittest.TestCase):
         def make_run(role, scale, factor):
             samples = [{"round": number, "total_response_time": factor * number, "plan_duration": factor * number / 2,
                         "operator_work": factor * number / 3} for number in (1, 2, 3)]
-            return {"role": role, "label": role.capitalize(), "directory": Path(f"/x/{role}{scale}"),
-                    "metadata": {"measured_rounds": 3, "scale_factor": scale, "workers_per_cu": 1},
-                    "queries": {query: {"samples": samples, "failures": []} for query in ("q1.pb", "q2.pb")}}
+            return TimingRun(role=role, label=role.capitalize(), directory=Path(f"/x/{role}{scale}"),
+                             results_path=Path(f"/x/{role}{scale}/results.json"),
+                             benchmark={"setup": {"measured_rounds": 3, "scale_factor": scale, "workers_per_cu": 1}},
+                             queries={query: {"samples": samples, "failures": []} for query in ("q1.pb", "q2.pb")})
         pair = [make_run("baseline", 2, 1.0), make_run("comparison", 2, 1.1)]
         timing = {"metrics": ["total_response_time", "plan_duration", "operator_work"], "queries_per_page": 6,
                   "change_queries_per_page": 13, "min_ci_n": 10, "bootstrap": {"resamples": 100, "confidence": .95, "seed": 0},

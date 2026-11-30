@@ -9,7 +9,6 @@ from __future__ import annotations
 import bisect
 import json
 import multiprocessing as mp
-import os
 from pathlib import Path
 import re
 import statistics
@@ -67,7 +66,8 @@ def integrate(samples: list[dict], times: list[int], start_ns: int, end_ns: int)
 class MemorySession:
     """Coordinate one collector process and relate its samples to plan intervals."""
 
-    def __init__(self, pid: int, directory: Path, interval_ms=20.0, baseline_ms=500.0, tail_ms=500.0):
+    def __init__(self, pid: int, directory: Path, benchmark: dict | None = None,
+                 interval_ms=20.0, baseline_ms=500.0, tail_ms=500.0):
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.samples_path = self.directory / 'memory_samples.csv'
@@ -79,11 +79,11 @@ class MemorySession:
         self.tail_seconds = tail_ms / 1000
         self.max_gap_ns = int(interval_ms * GAP_FACTOR * 1e6)
 
-        # settings are persisted so later analysis does not depend on CLI defaults
-        self.metadata = {'session_id': self.directory.name, 'cu_pid': pid,
-                         'host': os.uname().nodename, 'source': 'status',
-                         'interval_ms': interval_ms, 'max_gap_ms': self.max_gap_ns / 1e6,
-                         'clock': 'CLOCK_MONOTONIC', 'scope': 'whole_CU_RSS',
+        # metadata.benchmark: the run settings shared with results.json (which adds setup.plan_source)
+        self.benchmark = benchmark or {}
+
+        # metadata.memory: collector settings and statistics, persisted so later analysis does not depend on CLI defaults
+        self.metadata = {'interval_ms': interval_ms, 'max_gap_ms': self.max_gap_ns / 1e6,
                          'baseline_bytes': None, 'baseline_duration_ms': baseline_ms,
                          'tail_ms': tail_ms, 'errors': [], 'warnings': []}
 
@@ -119,7 +119,6 @@ class MemorySession:
         self._cond = threading.Condition()  # guards the two fields below
         self._latest_flush = 0              # highest "flush #N" seen in a CU reply
         self._flush_failed = False
-        self.metadata['memtrack_log'] = str(self.memlog_path)
 
         # registered once: handles every TEXT message of the session, replaces the default print handler
         client.register_callback(TcpPackageType.TEXT, self._on_cu_text)
@@ -211,7 +210,6 @@ class MemorySession:
             raise RuntimeError('baseline requires at least two memory samples; increase --memory-baseline-ms')
 
         self.metadata.update(baseline_bytes=statistics.median(s['rss_bytes'] for s in samples),
-                             baseline_start_ns=start, baseline_end_ns=end,
                              baseline_sample_count=len(samples))
 
     def begin_plan(self, plan_id, query, round_number, warmup, submitted):
@@ -281,8 +279,7 @@ class MemorySession:
         gaps_ns = [b - a for a, b in zip(times, times[1:])]
 
         # report the sampling behaviour that was actually achieved
-        self.metadata.update(sample_count=len(samples),
-                             mean_sample_interval_ms=statistics.fmean(gaps_ns) / 1e6 if gaps_ns else None,
+        self.metadata.update(mean_sample_interval_ms=statistics.fmean(gaps_ns) / 1e6 if gaps_ns else None,
                              max_sample_interval_ms=max(gaps_ns) / 1e6 if gaps_ns else None)
 
         long_gaps = sum(gap > self.max_gap_ns for gap in gaps_ns)
@@ -296,10 +293,8 @@ class MemorySession:
         for plan in self.plans.values():
             plan['rss'] = integrate(samples, times, plan['start_ns'], plan['end_ns']) if 'end_ns' in plan else None
 
-        document = {'metadata': self.metadata, 'plans': list(self.plans.values()),
-                    'interpretation': 'plans: whole-CU RSS during the plan interval, overlapping integrals are not additive. '
-                                      'operator_tracking: requested capacity attributed to the producing operator (virtual, not RSS); '
-                                      'its operators carry the whole-CU RSS during their interval under "rss".'}
+        document = {'metadata': {'benchmark': self.benchmark, 'memory': self.metadata},
+                    'plans': list(self.plans.values())}
 
         if tracking_events is not None:
             try:

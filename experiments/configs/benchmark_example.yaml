@@ -8,6 +8,9 @@ benchmark:
   runs: 10
   warmup_runs: 0
   write_benchmark_results: true  # --write-benchmark-results / --no-write-benchmark-results
+  # Recorded only: run_query.py runs all rounds of a session on one CU. Set true when a wrapper script
+  # restarts the CU between sessions of one experiment (e.g. scripts/test_plans.sh --restart-between-rounds).
+  cu_restarted_between_runs: false
 
   # Optional ram tracking (RSS measurement + per-operator memory tracking); enabling it also writes benchmark results.
   memtrack: true  # --memtrack / --no-memtrack; needs a CU built with RAM_TRACKING
@@ -22,18 +25,13 @@ compilation:
 
 # Describe the settings used to generate the prebuilt plans.
 # This metadata does not enable or disable optimizations in the runner.
-optimization:
+optimizer_config:
   mat_type: lateMat  # std, lateMat, or lateMatHybrid
   gco: false
   merge_sort: true
   semi_joins: false
-  materialize_into_join: false
 
-# Additional experiment variant metadata.
-# --variant KEY=VALUE overrides/adds entries here; the flag can be repeated.
-variant:
-  materialize_into_join: false
-
-experiment:
-  reason: "Baseline late-no-gco plans without materialization merged into joins"
-  notes: "Add machine, data, or revision notes here."
+# Operator merging of the prebuilt plans; also names the result directory (benchmarking/data/into_join=false/...).
+# --mat-merging KEY=VALUE overrides/adds entries here; the flag can be repeated.
+mat_merging:
+  into_join: false

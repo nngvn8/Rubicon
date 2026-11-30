@@ -3,11 +3,13 @@
 Pure functions: loaded tables in, arrays out. Event values are bytes; figure data is in MiB.
 """
 import statistics
+from dataclasses import replace
 
 import numpy as np
 import pandas as pd
 
 from helpers.naming import natural_key
+from helpers.structures import Curve, MemoryRun, OperatorKey, OperatorSegment, Plan, PlanBar, Trace
 
 ALLOC, SHRINK, FREE, TEMP, DROPPED = 0, 1, 2, 3, 4
 MIB = 1024 ** 2
@@ -52,7 +54,7 @@ def plan_timeline(steps_per_operator: list[list[tuple]]) -> tuple[np.ndarray, np
     return times[last], levels[last]
 
 
-def memory_curves(events: pd.DataFrame, plan_ids: list[int]) -> dict:
+def memory_curves(events: pd.DataFrame, plan_ids: list[int]) -> tuple[dict[OperatorKey, Curve], dict[int, Curve]]:
     # Events of the selected plans; dropped events carry no operator.
     dropped = bool((events["kind"] == DROPPED).any())
     selected = events[events["plan"].isin(plan_ids) & (events["kind"] != DROPPED)]
@@ -78,7 +80,7 @@ def memory_curves(events: pd.DataFrame, plan_ids: list[int]) -> dict:
             owner["steps"].append((t, value))
 
     # Step functions and ramps per operator; their points are later summed per plan.
-    operators, alloc_steps, plan_steps, plan_ramps = {}, {}, {}, {}
+    operator_curves, plan_operators, alloc_steps, plan_steps, plan_ramps = {}, {}, {}, {}, {}
     for (plan, item), owner in owners.items():
         if not owner["temps"]:
             if dropped:
@@ -104,49 +106,50 @@ def memory_curves(events: pd.DataFrame, plan_ids: list[int]) -> dict:
         estimate_t, estimate = estimate_curve([step[0] for step in steps], [step[1] for step in steps], ramps)
 
         retained = [outputs for t, _, outputs in alloc_steps_owner if t <= end_ns][-1]
-        operators[(plan, item)] = {"t": np.array([step[0] for step in alloc_steps_owner]),
-                                   "allocation": np.array([step[1] for step in alloc_steps_owner], dtype=float),
-                                   "estimate_t": estimate_t, "estimate": estimate,
-                                   "start_ns": start_ns, "end_ns": end_ns, "retained": retained}
+        curve = Curve(t=np.array([step[0] for step in alloc_steps_owner]),
+                      allocation=np.array([step[1] for step in alloc_steps_owner], dtype=float),
+                      estimate_t=estimate_t, estimate=estimate, start_ns=start_ns, end_ns=end_ns, retained=retained)
+        operator_curves[OperatorKey(plan, item)] = curve
+        plan_operators.setdefault(plan, []).append(curve)
         plan_ramps.setdefault(plan, []).extend(ramps)
         plan_steps.setdefault(plan, []).append(steps)
         alloc_steps.setdefault(plan, []).append(alloc_steps_owner)
 
-    # Plan curves: allocation and estimate each on the time axis of their own points.
-    plans = {}
+    # Plan curves: allocation and estimate each on the time axis of their own points; span and retained over operators.
+    plan_curves = {}
     for plan, steps_per_operator in alloc_steps.items():
         t, allocation = plan_timeline(steps_per_operator)
         step_t, step_levels = plan_timeline(plan_steps[plan])
         estimate_t, estimate = estimate_curve(step_t, step_levels, plan_ramps[plan])
-        plans[plan] = {"t": t, "allocation": allocation, "estimate_t": estimate_t, "estimate": estimate}
-    return {"operators": operators, "plans": plans}
+        operators = plan_operators[plan]
+        plan_curves[plan] = Curve(t=t, allocation=allocation, estimate_t=estimate_t, estimate=estimate,
+                                  start_ns=min(operator.start_ns for operator in operators),
+                                  end_ns=max(operator.end_ns for operator in operators),
+                                  retained=sum(operator.retained for operator in operators))
+    return operator_curves, plan_curves
 
 
-def prepare_curves(run: dict) -> dict:
+def prepare_curves(run: MemoryRun) -> MemoryRun:
     # Curves of every completed plan, warmup included; the views select the plans they show.
-    plan_ids = [plan["plan_id"] for plan in run["summary"]["plans"] if "end_ns" in plan]
-    return {**run, "curves": memory_curves(run["events"], plan_ids)}
+    plan_ids = [plan.plan_id for plan in run.plans if plan.completed]
+    operator_curves, plan_curves = memory_curves(run.events, plan_ids)
+    return replace(run, operator_curves=operator_curves, plan_curves=plan_curves)
 
 
-def measured_plans(summary: dict) -> dict:
-    # Completed plan windows of measured (non-warmup) rounds, by plan id.
-    return {plan["plan_id"]: plan for plan in summary["plans"] if not plan["warmup"] and "end_ns" in plan}
-
-
-def step_sum(curves: list[dict], grid: np.ndarray) -> np.ndarray:
+def step_sum(curves: list[Curve], grid: np.ndarray) -> np.ndarray:
     # Add step curves on a common grid: each level holds until the next point.
     total = np.zeros(len(grid))
     for curve in curves:
-        index = np.searchsorted(curve["t"], grid, side="right") - 1
-        total += np.where(index >= 0, curve["allocation"][np.clip(index, 0, None)], 0.0)
+        index = np.searchsorted(curve.t, grid, side="right") - 1
+        total += np.where(index >= 0, curve.allocation[np.clip(index, 0, None)], 0.0)
     return total
 
 
-def line_sum(curves: list[dict], grid: np.ndarray) -> np.ndarray:
+def line_sum(curves: list[Curve], grid: np.ndarray) -> np.ndarray:
     # Add estimate curves on a common grid: straight lines between points, zero before the first point.
     total = np.zeros(len(grid))
     for curve in curves:
-        total += np.interp(grid, curve["estimate_t"], curve["estimate"], left=0.0)
+        total += np.interp(grid, curve.estimate_t, curve.estimate, left=0.0)
     return total
 
 
@@ -178,52 +181,50 @@ def estimate_curve(step_t: list, step_levels: list, ramps: list[tuple]) -> tuple
     return np.array(point_t), np.array(point_values, dtype=float)
 
 
-def build_trace(run: dict, plans: dict, start_ns: int, end_ns: int, pad_ns: int = int(0.5e9)) -> dict:
+def build_trace(run: MemoryRun, plans: dict[int, Plan], start_ns: int, end_ns: int, pad_ns: int = int(0.5e9)) -> Trace:
     # RSS above baseline, allocation and estimate on the sample times of [start_ns - pad, end_ns + pad], in s and MiB.
-    times = run["samples"]["timestamp_ns"].to_numpy()
-    rss = run["samples"]["rss_bytes"].to_numpy(dtype=float)
-    baseline = run["summary"]["metadata"].get("baseline_bytes") or rss[0]
+    times = run.rss_samples["timestamp_ns"].to_numpy()
+    rss = run.rss_samples["rss_bytes"].to_numpy(dtype=float)
+    baseline = run.baseline_bytes or rss[0]
     keep = (times >= start_ns - pad_ns) & (times <= end_ns + pad_ns)
     grid = times[keep]
-    plan_curves = [run["curves"]["plans"][plan] for plan in plans if plan in run["curves"]["plans"]]
+    plan_curves = [run.plan_curves[plan_id] for plan_id in plans if plan_id in run.plan_curves]
 
     # Plan windows and operator segments relative to the trace start.
-    plan_bars = [(plan["query"], (plan["start_ns"] - start_ns) / 1e9, (plan["end_ns"] - start_ns) / 1e9,
-                  plan["warmup"]) for plan in plans.values()]
-    operator_segments = [(plans[plan]["query"], (operator["start_ns"] - start_ns) / 1e9,
-                          (operator["end_ns"] - start_ns) / 1e9)
-                         for (plan, _), operator in run["curves"]["operators"].items() if plan in plans]
-    return {"t": (grid - start_ns) / 1e9, "rss": (rss[keep] - baseline) / MIB,
-            "allocation": step_sum(plan_curves, grid) / MIB if plan_curves else None,
-            "estimate": line_sum(plan_curves, grid) / MIB if plan_curves else None,
-            "plans": plan_bars, "operators": operator_segments}
+    plan_bars = [PlanBar(plan.query, (plan.start_ns - start_ns) / 1e9, (plan.end_ns - start_ns) / 1e9, plan.warmup)
+                 for plan in plans.values()]
+    operator_segments = [OperatorSegment(plans[key.plan].query, (curve.start_ns - start_ns) / 1e9,
+                                         (curve.end_ns - start_ns) / 1e9)
+                         for key, curve in run.operator_curves.items() if key.plan in plans]
+    return Trace(t=(grid - start_ns) / 1e9, rss=(rss[keep] - baseline) / MIB,
+                 allocation=step_sum(plan_curves, grid) / MIB if plan_curves else None,
+                 estimate=line_sum(plan_curves, grid) / MIB if plan_curves else None,
+                 plans=plan_bars, operators=operator_segments)
 
 
-def round_trace(run: dict, round_number: int) -> dict:
-    plans = {plan_id: plan for plan_id, plan in measured_plans(run["summary"]).items()
-             if plan["round"] == round_number}
-    return build_trace(run, plans, min(plan["start_ns"] for plan in plans.values()),
-                       max(plan["end_ns"] for plan in plans.values()))
+def round_trace(run: MemoryRun, round_number: int) -> Trace:
+    plans = {plan_id: plan for plan_id, plan in run.measured_plans.items() if plan.round == round_number}
+    return build_trace(run, plans, min(plan.start_ns for plan in plans.values()),
+                       max(plan.end_ns for plan in plans.values()))
 
 
-def all_rounds_trace(run: dict) -> dict:
-    plans = {plan["plan_id"]: plan for plan in run["summary"]["plans"] if "end_ns" in plan}
-    times = run["samples"]["timestamp_ns"]
+def all_rounds_trace(run: MemoryRun) -> Trace:
+    plans = {plan.plan_id: plan for plan in run.plans if plan.completed}
+    times = run.rss_samples["timestamp_ns"]
     return build_trace(run, plans, int(times.iloc[0]), int(times.iloc[-1]), 0)
 
 
-def mean_trace(run: dict, first_round: int = 2) -> dict:
+def mean_trace(run: MemoryRun, first_round: int = 2) -> Trace:
     # Rounds first_round..N, each as its own trace with plan boundaries as anchors.
-    plans = measured_plans(run["summary"])
-    rounds = sorted({plan["round"] for plan in plans.values() if plan["round"] >= first_round})
-    sequential = run["summary"]["metadata"].get("benchmark", {}).get("execution_mode") == "sequential"
+    rounds = sorted({plan.round for plan in run.measured_plans.values() if plan.round >= first_round})
+    sequential = run.execution_mode == "sequential"
     traces, anchors = [], []
     for number in rounds:
         trace = round_trace(run, number)
 
         # Plans overlap in concurrent mode, so only the round boundaries are anchors there.
-        edges = sorted(t for _, start, end, _ in trace["plans"] for t in (start, end)) if sequential else []
-        anchors.append([trace["t"][0], *edges, trace["t"][-1]])
+        edges = sorted(t for bar in trace.plans for t in (bar.start, bar.end)) if sequential else []
+        anchors.append([trace.t[0], *edges, trace.t[-1]])
         traces.append(trace)
 
     # Warp each round onto the mean anchors and average RSS, allocation and estimate on one axis.
@@ -231,75 +232,65 @@ def mean_trace(run: dict, first_round: int = 2) -> dict:
     axis = np.arange(mean_anchors[0], mean_anchors[-1], GRID_S)
     rss, allocation, estimate = [], [], []
     for trace, own in zip(traces, anchors):
-        warped = np.interp(trace["t"], own, mean_anchors)
-        rss.append(np.interp(axis, warped, trace["rss"]))
-        if trace["allocation"] is not None:
-            allocation.append(np.interp(axis, warped, trace["allocation"]))
-            estimate.append(np.interp(axis, warped, trace["estimate"]))
+        warped = np.interp(trace.t, own, mean_anchors)
+        rss.append(np.interp(axis, warped, trace.rss))
+        if trace.allocation is not None:
+            allocation.append(np.interp(axis, warped, trace.allocation))
+            estimate.append(np.interp(axis, warped, trace.estimate))
     rss = np.array(rss)
 
     # Plan bars sit between the mean anchors; sorting by start pairs them with the sorted anchors.
-    queries = [query for query, *_ in sorted(traces[0]["plans"], key=lambda plan: plan[1])] if sequential else []
+    queries = [bar.query for bar in sorted(traces[0].plans, key=lambda bar: bar.start)] if sequential else []
     edges = mean_anchors[1:-1].reshape(-1, 2) if sequential else np.empty((0, 2))
-    return {"t": axis, "rss": rss.mean(axis=0), "rss_band": (rss.min(axis=0), rss.max(axis=0)),
-            "allocation": np.mean(allocation, axis=0) if allocation else None,
-            "estimate": np.mean(estimate, axis=0) if estimate else None,
-            "plans": [(query, start, end, False) for query, (start, end) in zip(queries, edges)], "operators": []}
+    return Trace(t=axis, rss=rss.mean(axis=0), rss_band=(rss.min(axis=0), rss.max(axis=0)),
+                 allocation=np.mean(allocation, axis=0) if allocation else None,
+                 estimate=np.mean(estimate, axis=0) if estimate else None,
+                 plans=[PlanBar(query, start, end, False) for query, (start, end) in zip(queries, edges)], operators=[])
 
 
-def trace_data(run: dict, trace: dict, title: str, stacked: bool = False) -> dict:
+def trace_data(run: MemoryRun, trace: Trace, title: str, stacked: bool = False) -> dict:
     # Everything render_memory needs for one figure.
-    return {"trace": trace, "title": title, "stacked": stacked,
-            "max_gap_s": run["summary"]["metadata"].get("max_gap_ms", float("inf")) / 1e3}
+    return {"trace": trace, "title": title, "stacked": stacked, "max_gap_s": run.max_gap_ms / 1e3}
 
 
-def execution_mode(run: dict) -> str:
-    return run["summary"]["metadata"].get("benchmark", {}).get("execution_mode", "")
-
-
-def prepare_timeline(run: dict, memory: dict) -> list[tuple]:
+def prepare_timeline(run: MemoryRun, memory: dict) -> list[tuple]:
     # Measured rounds 1 and 2, those present in the run.
-    present = {plan["round"] for plan in measured_plans(run["summary"]).values()}
+    present = {plan.round for plan in run.measured_plans.values()}
     return [(f"memory/round_{number}.png",
-             trace_data(run, round_trace(run, number), f"Measured round {number} ({execution_mode(run)})"))
+             trace_data(run, round_trace(run, number), f"Measured round {number} ({run.execution_mode or ''})"))
             for number in (1, 2) if number in present]
 
 
-def prepare_mean(run: dict, memory: dict) -> list[tuple]:
-    last = max(plan["round"] for plan in measured_plans(run["summary"]).values())
-    title = f"Mean of measured rounds 2..{last} ({execution_mode(run)}), aligned on plan boundaries"
+def prepare_mean(run: MemoryRun, memory: dict) -> list[tuple]:
+    last = max(plan.round for plan in run.measured_plans.values())
+    title = f"Mean of measured rounds 2..{last} ({run.execution_mode or ''}), aligned on plan boundaries"
     return [(f"memory/mean_rounds_2-{last}.png", trace_data(run, mean_trace(run), title))]
 
 
-def prepare_stacked(run: dict, memory: dict) -> list[tuple]:
-    title = f"All rounds ({execution_mode(run)})"
+def prepare_stacked(run: MemoryRun, memory: dict) -> list[tuple]:
+    title = f"All rounds ({run.execution_mode or ''})"
     return [("memory/all_rounds.png", trace_data(run, all_rounds_trace(run), title, stacked=True))]
 
 
-def plan_metrics(run: dict) -> dict:
-    # Retained bytes per plan: outputs of all its operators at their end.
-    curves = run["curves"]
-    retained = {}
-    for (plan, _), operator in curves["operators"].items():
-        retained[plan] = retained.get(plan, 0) + operator["retained"]
-
-    # Median over the measured rounds of footprint (retained) and peak allocation per query, in MiB.
+def plan_metrics(run: MemoryRun) -> dict:
+    # Median over the measured rounds of footprint (retained outputs of all operators) and peak allocation per query,
+    # in MiB.
     per_query = {}
-    for plan_id, plan in measured_plans(run["summary"]).items():
-        if plan_id in curves["plans"]:
-            values = per_query.setdefault(plan["query"], {"retained": [], "peak": []})
-            values["retained"].append(retained[plan_id] / MIB)
-            values["peak"].append(curves["plans"][plan_id]["allocation"].max() / MIB)
+    for plan_id, plan in run.measured_plans.items():
+        curve = run.plan_curves.get(plan_id)
+        if curve is not None:
+            values = per_query.setdefault(plan.query, {"retained": [], "peak": []})
+            values["retained"].append(curve.retained / MIB)
+            values["peak"].append(curve.allocation.max() / MIB)
     return {query: {key: statistics.median(values) for key, values in metrics.items()}
             for query, metrics in per_query.items()}
 
 
-def prepare_overview(runs: list[dict], memory: dict) -> list[tuple]:
+def prepare_overview(runs: list[MemoryRun], memory: dict) -> list[tuple]:
     # Metrics per execution mode and scale factor: {mode: {scale factor: {query: metrics}}}.
     by_mode = {}
     for run in runs:
-        benchmark = run["summary"]["metadata"]["benchmark"]
-        by_mode.setdefault(benchmark["execution_mode"], {})[int(benchmark["scale_factor"])] = plan_metrics(run)
+        by_mode.setdefault(run.execution_mode, {})[int(run.scale_factor)] = plan_metrics(run)
 
     # One figure per mode; growth ratios between the two largest scale factors, NaN without a positive base.
     figures = []
@@ -317,26 +308,26 @@ def prepare_overview(runs: list[dict], memory: dict) -> list[tuple]:
     return figures
 
 
-def plan_cross_metrics(run: dict) -> dict:
+def plan_cross_metrics(run: MemoryRun) -> dict:
     # Median over the measured rounds of peak, integral and average of the estimate curve, per query.
     # Units: MiB, MiB*s, MiB. The integral covers the plan window only.
     per_query = {}
-    for plan_id, window in measured_plans(run["summary"]).items():
-        curve = run["curves"]["plans"].get(plan_id)
+    for plan_id, plan in run.measured_plans.items():
+        curve = run.plan_curves.get(plan_id)
         if curve is None:
             continue
 
         # The curve's own points inside the window (both points of a jump, so it stays vertical) plus the line's
         # values at both window edges, integrated by the trapezoid rule. Points on an edge are kept: the extra edge
         # point only adds a zero-width trapezoid. Times relative to the window start keep nanosecond precision.
-        times, levels = curve["estimate_t"] - window["start_ns"], curve["estimate"]
-        duration_ns = window["end_ns"] - window["start_ns"]
+        times, levels = curve.estimate_t - plan.start_ns, curve.estimate
+        duration_ns = plan.end_ns - plan.start_ns
         inside = (times >= 0) & (times <= duration_ns)
         grid = np.concatenate(([0], times[inside], [duration_ns])).astype(float)
         grid_levels = np.concatenate(([np.interp(0, times, levels, left=0.0)], levels[inside],
                                       [np.interp(duration_ns, times, levels, left=0.0)]))
         integral = float(np.trapz(grid_levels, grid)) / 1e9 / MIB
-        values = per_query.setdefault(window["query"], {"peak": [], "integral": [], "average": []})
+        values = per_query.setdefault(plan.query, {"peak": [], "integral": [], "average": []})
         values["peak"].append(levels.max() / MIB)
         values["integral"].append(integral)
         values["average"].append(integral / (duration_ns / 1e9))
@@ -356,25 +347,24 @@ def deviation_matrix(runs: dict, queries: list[str], scale_factors: list[int], k
     return matrix
 
 
-def prepare_cross_scale(runs: list[dict], memory: dict) -> list[tuple]:
-    # Metrics per mode, variant and scale factor.
+def prepare_cross_scale(runs: list[MemoryRun], memory: dict) -> list[tuple]:
+    # Metrics per mode, mat_merging.into_join and scale factor.
     runs_by_mode = {}
     for run in runs:
-        benchmark = run["summary"]["metadata"]["benchmark"]
-        by_variant = runs_by_mode.setdefault(benchmark["execution_mode"], {False: {}, True: {}})
-        by_variant[benchmark["variant"]["materialize_into_join"]][int(benchmark["scale_factor"])] = plan_cross_metrics(run)
+        by_merging = runs_by_mode.setdefault(run.execution_mode, {False: {}, True: {}})
+        by_merging[run.merged_into_join][int(run.scale_factor)] = plan_cross_metrics(run)
 
     # Queries: union over all runs, in natural order.
-    queries = sorted({query for by_variant in runs_by_mode.values() for scales in by_variant.values()
+    queries = sorted({query for by_merging in runs_by_mode.values() for scales in by_merging.values()
                       for metrics in scales.values() for query in metrics}, key=natural_key)
 
     # One figure per metric, with one deviation matrix per execution mode.
     figures = []
     for key in ("peak", "integral", "average"):
         matrices = {}
-        for mode, by_variant in runs_by_mode.items():
-            scale_factors = sorted(by_variant[False])
-            matrices[mode] = (scale_factors, deviation_matrix(by_variant, queries, scale_factors, key))
+        for mode, by_merging in runs_by_mode.items():
+            scale_factors = sorted(by_merging[False])
+            matrices[mode] = (scale_factors, deviation_matrix(by_merging, queries, scale_factors, key))
         figures.append((f"memory/cross_scale_{key}.png",
                         {"key": key, "matrices": matrices, "queries": queries,
                          "limits": tuple(memory["color_limits"])}))

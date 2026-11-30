@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 from helpers.notices import take_notices
+from helpers.structures import MemoryRun
 from pipelinesteps import (config, discover, load, prepare_memory, prepare_timing, publish, render_memory,
                            render_timing, validate)
 
@@ -48,18 +49,18 @@ def run_timing_batch(timing: dict, kind: str, plots: list[str]) -> Path:
     if kind == "cross_scale":
         description = "_".join(part for part in (timing.get("name"), "cross-scale") if part)
     else:
-        description = timing.get("name") or f"{runs[0]['label']}__vs__{runs[1]['label']}"
+        description = timing.get("name") or f"{runs[0].label}__vs__{runs[1].label}"
     name = publish.batch_name(output_dir, description)
 
     # Prepare: counts for the checks, then the data of every figure.
     queries = prepare_timing.select_queries(runs, timing)
     if kind == "cross_scale":
         metrics = [timing["cross_scale"]["metric"]]
-        names = [f"SF {run['metadata']['scale_factor']}, {run['role']}" for run in runs]
+        names = [f"SF {run.scale_factor}, {run.role}" for run in runs]
         caption = prepare_timing.cross_scale_caption(runs, name)
     else:
         metrics = timing["metrics"]
-        names = [run["label"] for run in runs]
+        names = [run.label for run in runs]
         caption = prepare_timing.pair_caption(runs, name)
     counts = prepare_timing.observation_counts(runs, names, queries, metrics)
     prepared = {}
@@ -75,8 +76,8 @@ def run_timing_batch(timing: dict, kind: str, plots: list[str]) -> Path:
             print(f"Rendered {relative_path}")
 
     # Publish figures with a manifest of inputs, config and notices.
-    inputs = [{"role": run["role"], "label": run["label"], "path": str(run["results_path"]),
-               "metadata": run["metadata"]} for run in runs]
+    inputs = [{"role": run.role, "label": run.label, "path": str(run.results_path), "benchmark": run.benchmark}
+              for run in runs]
     manifest = {"kind": "timing-cross-scale" if kind == "cross_scale" else "timing",
                 "config": {**timing, "plots": plots}, "inputs": inputs, "queries": queries,
                 "notices": take_notices()}
@@ -95,7 +96,7 @@ def run_timing(timing: dict) -> None:
         print(f"Completed batch: {run_timing_batch(timing, 'cross_scale', ['cross_scale'])}")
 
 
-def run_memory_batch(runs: list[dict], memory: dict, plots: list[str], description: str) -> Path:
+def run_memory_batch(runs: list[MemoryRun], memory: dict, plots: list[str], description: str) -> Path:
     # Prepare and render every figure of this batch.
     output_dir = Path(memory["output_dir"])
     name = publish.batch_name(output_dir, description)
@@ -107,7 +108,7 @@ def run_memory_batch(runs: list[dict], memory: dict, plots: list[str], descripti
             print(f"Rendered {relative_path}")
 
     # Publish figures with a manifest of inputs, config and notices.
-    inputs = [{"path": str(run["directory"]), "metadata": run["summary"]["metadata"]} for run in runs]
+    inputs = [{"path": str(run.directory), "benchmark": run.benchmark, "memory": run.memory} for run in runs]
     manifest = {"kind": "memory", "config": {**memory, "plots": plots}, "inputs": inputs, "notices": take_notices()}
     return publish.publish(output_dir, name, figures, manifest)
 
@@ -132,10 +133,8 @@ def run_memory(memory: dict) -> None:
     # Per-run kinds: one batch per run.
     for run, plots in zip(runs, plots_per_run):
         if plots:
-            benchmark = run["summary"]["metadata"].get("benchmark", {})
-            variant = "merged" if benchmark.get("variant", {}).get("materialize_into_join") else "unmerged"
-            description = f"{benchmark.get('execution_mode')}_{variant}_sf{benchmark.get('scale_factor')}_" \
-                          f"{run['directory'].name.split('_')[0]}"
+            merging = "merged" if run.merged_into_join else "unmerged"
+            description = f"{run.execution_mode}_{merging}_sf{run.scale_factor}_{run.directory.name.split('_')[0]}"
             print(f"Completed batch: {run_memory_batch([run], memory, plots, description)}")
 
     # Comparison kinds: one batch for each kind over all runs.
