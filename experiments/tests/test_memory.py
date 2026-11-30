@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from utils.memory import MIB, MemorySession, integrate
 from utils.memory_collector import collect_samples, load_samples, process_identity, read_rss
 from utils import memtrack
-from proto import ConfigurationRequests_pb2, NetworkRequests_pb2, QueryPlan_pb2, WorkRequest_pb2, WorkResponse_pb2
+from proto import ConfigurationRequests_pb2, NetworkRequests_pb2, QueryPlan_pb2, WorkItem_pb2, WorkRequest_pb2, WorkResponse_pb2
 from proto.UnitDefinition_pb2 import TcpPackageType, UnitType
 import run_query
 
@@ -336,6 +336,28 @@ class RunnerIntegrationTests(unittest.TestCase):
             self.assertNotIn('memory', result)
             self.assertFalse((path.parent / 'memory_samples.csv').exists())
             self.assertNotIn('plan_id', result['queries']['q1.pb']['samples'][0])
+
+    def test_plan_structure_is_written_next_to_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, _ = self.run_benchmark(Path(tmp), 'sequential', enabled=False)
+            structure = json.loads((path.parent / 'plan_structure.json').read_text())
+            self.assertEqual(list(structure), ['q1.pb', 'q2.pb'])
+            self.assertEqual(structure['q1.pb'], {'1': {'name': 'OP_FILTER', 'dependencies': []}})
+
+    def test_plan_structure_names_operators_and_dependencies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = QueryPlan_pb2.QueryPlan(planid=1)
+            plan.planitems.add(itemId=1, operatorId=WorkItem_pb2.OP_FILTER)
+            plan.planitems.add(itemId=2, operatorId=WorkItem_pb2.OP_HASHJOIN_MAT, dependsOn=[1, 3])
+            plan.planitems.add(itemId=3, operatorId=WorkItem_pb2.OP_FILTER)
+            pb = Path(tmp) / 'q.pb'
+            pb.write_bytes(plan.SerializeToString())
+            written = run_query.write_plan_structure([str(pb)], Path(tmp))
+            self.assertEqual(json.loads(written.read_text()), {'q.pb': {
+                '1': {'name': 'OP_FILTER', 'dependencies': []},
+                '2': {'name': 'OP_HASHJOIN_MAT', 'dependencies': [1, 3]},
+                '3': {'name': 'OP_FILTER', 'dependencies': []},
+            }})
 
     def test_memtrack_requires_written_results(self):
         argv = ['run_query.py', '-f', 'unused', '--no-write-benchmark-results', '--memtrack']
