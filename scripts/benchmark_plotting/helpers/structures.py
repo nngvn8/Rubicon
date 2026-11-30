@@ -7,6 +7,7 @@ setup.plan_source) and `memory` (collector settings and statistics, memory runs 
 load does no checks, validate runs afterwards; the properties read the fields every step needs.
 """
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import NamedTuple
 
@@ -58,6 +59,30 @@ class TimingRun(Run):
     queries: dict | None = None  # {query: {"samples": [{"round": int, <metric>: float | None}], "failures": [...]}}
 
 
+class OperatorName(Enum):
+    # Operator types of the plan files (WorkItem.proto OperatorType without the OP_ prefix), valued by proto number.
+    FILTER = 1
+    IDXSCAN = 2
+    NLJ = 3
+    HASHJOIN = 4
+    MERGEJOIN = 5
+    AGGREGATE = 6
+    SETOPERATION = 7
+    SORT = 8
+    MAP = 9
+    MATERIALIZE = 10
+    GROUPBY = 11
+    RESULT = 12
+    HASHJOIN_MAT = 13
+
+
+class Operator(NamedTuple):
+    # One item of a plan, from plan_structure.json.
+    item: int
+    name: OperatorName
+    dependencies: tuple[int, ...]  # item ids of the same plan this operator waits for
+
+
 @dataclass
 class Plan:
     # One submitted plan of memory_summary.json; times on the clock of the RSS samples.
@@ -67,6 +92,7 @@ class Plan:
     warmup: bool
     start_ns: int
     end_ns: int | None  # None if no response arrived
+    operators: dict[int, Operator] | None = None  # by item id; None without plan_structure.json or entry for the query
 
     @property
     def completed(self) -> bool:
@@ -95,6 +121,7 @@ class MemoryRun(Run):
     summary_path: Path  # memory_summary.json
     rss_path: Path  # memory_samples.csv
     events_path: Path  # memtrack_events.csv
+    structure_path: Path | None = None  # plan_structure.json; None for runs from before it was written
     memory: dict | None = None  # metadata.memory: baseline_bytes, max_gap_ms, errors, ...
     plans: list[Plan] | None = None
     rss_samples: pd.DataFrame | None = None  # timestamp_ns, rss_bytes: whole-CU RSS every few ms
