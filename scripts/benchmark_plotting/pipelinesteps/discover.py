@@ -38,5 +38,10 @@ def discover_memory_runs(memory: dict) -> list[MemoryRun]:
         for path in (run.summary_path, run.rss_path, run.events_path):
             if not path.is_file():
                 raise FileNotFoundError(f"{path} does not exist (memory runs need --memtrack data)")
+
+        # The plan structure is optional: older runs do not have it.
+        structure_path = Path(directory) / "plan_structure.json"
+        if structure_path.is_file():
+            run.structure_path = structure_path
         runs.append(run)
     return runs
