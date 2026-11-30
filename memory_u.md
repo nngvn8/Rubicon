@@ -2,10 +2,30 @@
 - read files from /proc/\<pid>/ to obtain process and memory information (what information does this folder contain and how is it structured?)
     - **Added:** `/proc` is virtual: Linux generates its contents when read.
     - **Added:** Per PID: `stat` (identity/state), `status` (summary), `maps` (mappings), `smaps_rollup` (memory totals), `task/` (threads).
-- for detailed information we read smaps_rollup file (key: RSS) and otherwise status file (key: VmRSS)
-    - What does RSS even mean? What does Vm mean? Something related to virtual?
-        - **Added:** RSS = Resident Set Size: resident RAM pages, including heap, stack, and mappings.
-        - **Added:** Vm means virtual memory. `VmRSS` reports resident RAM; `VmSize` reports virtual address-space size.
+    - RSS = Resident Set Size: resident RAM pages, including heap, stack, and mappings.
+    - Vm means virtual memory. `VmRSS` reports resident RAM; `VmSize` reports virtual address-space size.
+## Window
+- Structure
+    - plan_id
+    - start_time_ns
+    - end_time_ns
+    - memory: memory integral, dict
+        - duration_seconds
+        - integral_mib_seconds
+        - average_rss_mib
+        - sampling_limited: true if fewer than 2 samples fall inside the window)
+    - success (`plan` only)
+    - query: underlying query (`plan` only)
+    - round: current round (`plan` only)
+    - warmup: bool encoding "is warmup" (`plan` only)
+- Usage
+    - Encode time interval
+    - Base for memory integral
+- Remarks
+    - Windows may overlap
+    - Gets integral none if one of
+        - window not bracketed by samples
+        - plan never got a response
 
 # Architecture
 - Two main components: Session and Collector
@@ -14,57 +34,34 @@
         - holds configuration such as PID
             - process representation of this process?
                 - **Added:** `self.pid` = CU PID; `self.process` = collector process object. Session lives inside the runner.
-    - Collector as separate thread
-        - **Added:** Correction: separate **process**, with its own PID. See [spawn](#spawn-process-not-thread).
+    - Collector separate **process** (processes can consist of threads), with its own PID. See [spawn](#spawn-process-not-thread).
         - doing the actual measurements
-        - What is the pilot doing?
-            - **Added:** Measures read cost before choosing a source; see your later `_collect()` source-selection notes.
-            - **Added:** Seems understood later: your `_collect()` note says "default is tested for suitability by a pilot".
-        - Maintains a Pipe, don't know what it's for
-            - **Added:** Carries collector → session messages, not RSS samples. See [pipe](#pipe-compared-with-a-cli-pipe).
-            - **Added:** Seems partly understood later: `check()` reads messages; `_collect()` sends stopping statistics in your notes.
-    - both of them are stopped using an stop event
-        - **Added:** Only the collector reacts to this event. Session runs `finish()`; neither stops the CU.
+        - Maintains a Pipe, to "carry" collector → session messages, not RSS samples. See [pipe](#pipe-compared-with-a-cli-pipe).
+    - collector is stopped using a stopped event. Session runs `finish()`; neither stops the CU.
 
 # Functions 
 ## MemorySession
 - __init__
-    - **Added:** Validates settings; prepares metadata, windows, and operator records.
     - **Added:** Creates the pipe, shared event, and collector process object; does not start sampling.
-    - **Added:** `plans[id]` references the same dictionary stored in `windows`, rather than a copy.
     
 - start
-    - "spawns" collector (whatever spawn means exactly)
-        - **Added:** Starts a new Python interpreter/process running `_collect(...)`; not a new thread. See [spawn](#spawn-process-not-thread).
-    -  waits until `self.pipe.poll(30)` (not sure what polling a pipe means)
-        - **Added:** `poll(30)` waits at most 30 seconds for data/EOF; `recv()` receives the message.
+    - "spawns" collector: Starts a new Python interpreter/process running `collect_samples(...)`; not a new thread. See [spawn](#spawn-process-not-thread).
+    -  waits until `self.pipe.poll(30)`: `poll(30)` waits at most 30 seconds for data/EOF; `recv()` receives the message.
     - If not ready document errors in metadata otherwise document mesage of pipe in metadata
 - check()
-    - Read pipe to get messages from children
-        - **Added:** Exactly one child here. `poll()` without a timeout checks immediately; it does not wait for future messages.
+    - Read pipe to get messages from collector-child. `poll()` without a timeout checks immediately; it does not wait for future messages.
     - Document errors in metadata and raise RuntimeError on error or unexpected process exit
+    - Used by
 - baseline()
-    - collect samples within timeframe
-        - **Added:** Child samples continuously; this method waits, then loads that CSV interval. Baseline is measured once, after warmup.
+    - collect samples within timeframe: Child samples continuously; this method waits, then loads that CSV interval. Baseline is measured once, after warmup.
     - compute median of that timeframe and use as basline
     - save in metadata
 - begin_plan()
-    - Create a window with (kind, warmup, plan, query, round, starttime)
-    - save window in windows array
     - reference it in dict via plan id
 - complete_plan()
     - enrich window (.update())(window created by begin_plan())
         - endtime
         - success: boolean if successfull, based on terminal string
-        - all extended results of each operator (native_operator)
-        - operator_alignment_error (Errorstring, None if there was none)
-            - **Added:** Current-code discrepancy: `window['    '] = reason` uses a blank key instead. Existing code was left unchanged.
-                - **Me**: That was me by accident. Fixed it. Is it correct?
-    - build operator dict based on operator generated by aligned_operators(), enriching it with
-        - planId
-        - query
-        - round
-        - warmup (bool)
     - calls check() (to wait for any messages of collector or what for?)
         - **Added:** Checks already-available collector messages/errors after processing a response. Does not wait for a sample.
 - finish()
@@ -72,42 +69,17 @@
     - set finalize attribute of session to true
         - **Added:** `finalized` prevents repeated finalization; it is set before cleanup, not proof that cleanup succeeded.
     - record benchmark errors, create one for keyboard interrupt
-    - sample latest end time found in windows (therefore of operator) as start time of tail
-        - **Added:** Uses latest **plan response arrival**, not operator end. It filters `kind == "plan"`.
     - trigger stop event
     - close the collector (don't really understand what is happening and being checked there)
         - **Added:** Request stop → wait up to 5 seconds → terminate if still alive → wait again → collect errors/statistics.
         - **Added:** `join()` waits; it does not stop a process. See [stop event](#stop-event-and-shutdown).
     - save some metadata about the sampling (number of samples, max/min/mean of sampling intervals) (not sure what difference between read_ns and interval_ns is)
-        - **Added:** Read duration = `read_end_ns - read_start_ns`, including identity checks.
         - **Added:** Sample interval = distance between sample midpoints, including waits. Code records means/maxima, not minima.
     - integrate over each window and each operator (what's the difference even? Only corrected time? Maybe operator intervall vs timeframe)
-        - **Added:** `windows`: session/round/plan/tail. `operators`: operator intervals. Same RSS curve, different bounds; overlapping areas are not additive.
         - incomplete plans (not fully written to disk?) are not being integrated (becuase of comparability? Integrability is not a problem)
             - **Added:** No terminal response means no end timestamp. A partial area is calculable, but is not the full-plan integral.
-    - write metadata operators and windows to file
 
 ## Helper functions
-- aligned_operators()
-    - check if all new fields in the proto message are available
-        - if not return empty list
-    - compute offset (=?) between collector and operator
-        - **Added:** Difference between paired clocks at one moment, not operator start versus sample time. See [clocks](#clock-offset-and-uncertainty).
-    - add offset to each time within extended result of each operator
-    - filter out operators where start time and end time are within `[submission - uncertainty, arrived + uncertainty]`
-        - **Added:** Reverse: intervals **inside** these bounds are accepted; also require `start <= end`.
-        - **Added:** One invalid interval rejects alignment for the **whole plan**.
-    - for all remaining operators create a result item in results list containing
-        - **Added:** All mapped intervals must pass; errors do not leave a partially accepted list.
-        - operator id
-        - start time
-        - end time
-        - uncertainty
-    - return results and reason
-        - reason errorstring if initial check regarding proto otherwise empty
-            - **Added:** Reason is also an error string for invalid time bounds; `None` on success.
-        - results is list of results or empty list if error in initial check
-            - **Added:** Empty on either missing anchor fields or invalid bounds. Original native timings remain stored separately.
 - process_identity()
     - returns the identity of a function, by returning it's starting time
         - **Added:** Correction: identity of a **process**, using its start time.
@@ -115,38 +87,23 @@
             - **Added:** Linux can reuse an exited process's PID. Same PID + different start time identifies replacement.
     - reads the \<pid>stat file to obtain this information
         - **Added:** Path: `/proc/<pid>/stat`; field 22 stores process start time since boot, in clock ticks.
-    - raises ProcessLookupError if Z or X indicates zombie or terminated process respectively 
 - read_rss()
     - read rss based on source
-        - source "smap_rollup" -> reads smap_rollup file (keys is RSS)
-            - **Added:** Exact spelling: source/file `smaps_rollup`, field `Rss:`. Capitalization matters when reading it.
         - source "status" -> reads status file (key is VmRSS)
-- _collect()
-    - Select source file in /proc/<pid>
-        - smaps_rollup as default
-            - **Added:** Default setting is `auto`; `smaps_rollup` is its initial candidate. The chosen source remains fixed.
-            - default is tested for suitability by a pilot
-            - fallback from default to status if (one of)
-                - smaps_rollup read is failing
-                    - **Added:** Only automatic mode falls back on permission/missing-file errors; an exited CU still causes failure.
-                - readtime is more than a quarter of measured timeframe
-                    - **Added:** Quarter of the requested **sampling interval**, not query duration. At 20 ms, the limit is 5 ms.
-        - If source explicitly specified, it is kept no matter the results of the pilot
+- collect_samples()
     - One more read_rss() to raise error if failing
     - Initialize: 
         - set `cpu_start_time` (`time.process_time()`), and `wall_time` (`time.perf_time()`)
             - **Added:** Actual wall timer: `time.perf_counter()`. Differences later measure collector CPU consumption versus elapsed time, including waits.
-        - Initialize csv writer, including setting column names (`read_start_ns`, `read_end_ns`, `timestamp_ns`, `rss_bytes`)
+        - Initialize csv writer, including setting column names (`timestamp_ns`, `rss_bytes`)
     - While loop:
         - perform until stop event is set (set by (only?) `.finish()`) - is checked before update of deadline, but after write subsequent readiness check
             - **Added:** Yes, normally only `finish()`. Errors/signals may end the child independently. See [shutdown](#stop-event-and-shutdown).
-        - ProcessLookupError if pid has changed before or after read of rss (using process_identity)
+        - ProcessLookupError if pid has changed after read of rss (using process_identity)
             - **Added:** Numeric PID may be unchanged: its stored start time is what gets compared.
         - read time is measured with wall time (`time.perf_counter_ns()`)
         - write row and increase counter for written rows
             - row writing
-                - start- and end time refer begin and and of read
-                    - **Added:** They bracket the whole identity-check → RSS-read → identity-check sequence.
                 - timestamp is `floor((start+end)/2)`
                 - rss
         - if not ready send ready over pipe (??????)
@@ -167,40 +124,21 @@
         - **Added:** You seem to understand its selection role in your next note: "selecting an interval".
     - determined high and low has to be an index of samples (len() also fine for some reason) I think this is selecting an interval?
         - **Added:** Yes. `len(samples)` is a valid insertion position, but not a sample index; this code rejects it before indexing.
-    - compute max gap in timestamps (measurements) in low high interval
     - Count samples within interval, by summing booleans (True=1, False=0)
     - Sampling is deemed limited if there are less than two samples within the lo:hi interval
         - **Added:** Counts requested `[start, end]`, excluding outside neighbors. Limited sampling flags an estimate; it does not automatically reject it.
-    - Add "issue" to the result if max_gap exceeded by:
-        - any distance between sample midpoints -> safeguarding against scheduling gaps
-        - any duration of a read -> safeguarding against slow reads
-    - If there is an issue return result as is and don't proceed
     - Crop integral interval to the exactly the interval, we want to compute (bracketing samples may lie outside)
     - Sum of trapezoids along the curve
         - Is always cropped to window: interpolate vertices of trapecoid using slope compute slope (f(b)-f(a))/(b-a)
             - Cropping can cause ta or tb to be outside [start, end] then interpolate rss[start] or rss[end] by using slope
                 - **Added:** Yes, with one adjustment: the selected neighbors already lie outside; cropping restricts the area to the window.
 
-# Information in Workitem
-- **Added:** The following fields actually belong to **PlanResponse**, not WorkItem; see `proto/WorkResponse.proto`.
-- ComputeUnitPid
-    - **Added:** Actual field: `computeUnitPid`; verifies the response came from the sampled CU PID.
-- ComputeUnitHost
-    - **Added:** Actual field: `computeUnitHost`; verifies the local hostname, not the grouper address.
-- CollectorTime ns
-    - **Added:** Actual field: `collectorClockNs`; CU-side monotonic anchor, not the timestamp of an RSS sample.
-- OperatorTime ns
-    - **Added:** Actual field: `operatorClockNs`; matching native-clock anchor, not an operator start/end.
-- ClockAnchorUncertainty (difference between anchor and interval end - not sure why included)
-    - **Added:** `clockAnchorUncertaintyNs`: half the clock-read bracket, not RSS sampling uncertainty. See [clocks](#clock-offset-and-uncertainty).
-
-
 > [!NOTE]
 > **Added explanations: this entire quoted block is new.**
 >
 > # Pipe compared with a CLI pipe
 > - CLI: `producer | consumer` connects producer stdout to consumer stdin.
-> - Here: `_collect.pipe.send(dict)` → pipe → `MemorySession.pipe.recv()`.
+> - Here: `collect_samples.pipe.send(dict)` → pipe → `MemorySession.pipe.recv()`.
 > - Same message-channel idea; no stdin/stdout redirection here. Python serializes/reconstructs dictionaries.
 > - `Pipe(duplex=False)` creates two ends in `__init__`: parent receives; child sends.
 > - Parent passes the sending end to the child, then closes its own copy. Child's copy remains usable.
@@ -222,7 +160,7 @@
 > 
 > # Spawn: process, not thread
 > - `get_context('spawn')` selects how multiprocessing starts children.
-> - Creating `Process(target=_collect, ...)` prepares an object; `.start()` launches a fresh Python process running `_collect(...)`.
+> - Creating `Process(target=collect_samples, ...)` prepares an object; `.start()` launches a fresh Python process running `collect_samples(...)`.
 > - Runner, collector, and CU have distinct PIDs. CU workers remain threads inside the CU.
 > - Session dictionaries stay in the runner; the child receives arguments and explicitly shared communication handles.
 > 
@@ -235,11 +173,6 @@
 > 
 > # Clock offset and uncertainty
 > - RSS timestamps and runner times use `CLOCK_MONOTONIC`; native operators use `high_resolution_clock`.
-> - CU reads: monotonic-before → native-clock → monotonic-after, immediately before sending a response.
-> - Monotonic anchor = midpoint(before, after); uncertainty = half their separation, rounded up to nanoseconds.
-> - Example in seconds: native anchor 1012, monotonic anchor 12 → offset -1000. Native operator start 1010 becomes monotonic 10.
-> - Thus durations stay unchanged; only the coordinate system changes. Assumes a stable clock relationship during the operation.
-> - Uncertainty slightly widens allowed submission/arrival bounds. It neither identifies RAM ownership nor recovers missed memory spikes.
 > 
 > # Bisect and window boundaries
 > - Example: timestamps `[0, 20, 40, 60]` ms; requested window `[25, 45]` ms.
@@ -249,7 +182,7 @@
 >   - **Follow-up:** With exact boundaries `[20, 40]`, this picks indices `[1, 2]`. Swapping left/right would unnecessarily pick the outside samples at 0 and 60 ms. For `[25, 45]`, swapping makes no difference because neither boundary exists in the list.
 > - `samples[lo:hi+1]` includes 20, 40, 60 ms, providing neighbors around both boundaries.
 > - Interpolate at 25 and 45 ms; integrate only 25 → 45, not 20 → 60.
-> - Missing neighbors mean no extrapolation: return null integral with a coverage issue.
+> - Missing neighbors mean no extrapolation: return null integral.
 > 
 > # Reference links
 > - [Python multiprocessing: processes, pipes, events](https://docs.python.org/3.12/library/multiprocessing.html)

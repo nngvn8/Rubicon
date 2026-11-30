@@ -1,0 +1,33 @@
+- One Thread Context (ThreadCtc) object per thread
+    - containing
+        - tempLive: currently allocated bytes held by *temporary* containers
+        - Also `owner`, the `(plan, item)` of the operator currently running on this thread.
+    - Is initialized and reset by Operator scope
+- OperatorScope encloses one operator call
+    - Sets and resets Thread Context (ThreadCtx), Owner and faults0_
+        - faults0_ is initial value of page faults
+    - records temp event with temp = 0 in the beginning and with ctx.tempLevel in the end
+        - first and last temp event can be used as timestamps for operator runtime
+    - WorkItem enrichment in the end (including fault-delta computation)
+- tracked_allocate, tracked_shrink: wrapper around alloc and realloc using low level helpers to document
+- onAlloc
+    - Helper for tacked_allocate, performs the actual recording, including calling record()
+    - books the buffer to the running operator and adds a record for the number of bytes allocated the point in time
+- onFree
+    - Called from `~Column` when an output buffer is freed, often long after the operator ended. A shrink records its own `-(oldBytes - newBytes)` event
+        - Also called when data is set to a column that already contains data. In that case the data is being overwritten.
+    - Not using ctx.owner because `~Column` runs on whichever thread drops the last reference, typically the worker handling `OP_RESULT` in `onFinish` at plan end. Most intermediate columns have been created and are therefore owned by other operators. Therefore for onFree these owners need to be used and not ctx.owner.
+- onTempAlloc
+    - Updates allocation data in case of a temporary allocation 
+    - updates tempLive and tempPeak
+        - Now: updates `tempLive` and writes a snapshot when `tempLive` moved by the byte-delta since the last one.
+- onTempFree
+    - Simlar to onTempAlloc
+- record
+    - Saves the sample: `(timestamp, plan, item, delta bytes)`
+    - used by onAlloc, onFree, onTempAlloc, onTempFree
+- Owner
+    - Used to document in memory to which operator in which plan (=owner) a change in memory attributes
+        - Therefore found in onAlloc, onFree
+    - Saved in ThreadCtx (updated by scope for each operator call)
+        - Also saved in `Column::owner` when the column takes its buffer. That copy is what `~Column` passes to `onFree`.
