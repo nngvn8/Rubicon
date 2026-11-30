@@ -12,5 +12,6 @@ results.csv
 data/plans
 data/pb_plans
 generated
-benchmarking
+benchmarking/*
+!benchmarking/data
 /testing/
