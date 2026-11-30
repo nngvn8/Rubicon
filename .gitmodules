@@ -1,3 +1,6 @@
 [submodule "ext/SIMDOperators"]
 	path = ext/SIMDOperators
 	url = git@github.com:nngvn8/SIMDOperators.git
+[submodule "benchmarking/data"]
+	path = benchmarking/data
+	url = git@github.com:nngvn8/rubicon-benchmark-data.git
