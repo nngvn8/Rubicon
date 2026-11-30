@@ -11,24 +11,26 @@ Status: Phase 1 implemented as optional collection in `experiments/run_query.py`
 
 ## Phase 1 usage and outputs
 
-Rebuild CU and regenerate Python protobufs for the additive clock-anchor/identity fields:
+Build the CU with RAM tracking and regenerate the Python protobufs (the `FLUSH_MEMORY_LOG` action), then run the batch script:
 
 ```bash
 bash generate_python_proto.sh
+cmake -B build -DRAM_TRACKING=ON
 cmake --build build --target computeUnit -j2
 bash scripts/run_benchmark_batches.sh
 ```
 
-Configure collection with `benchmark.measure_memory` and the `memory_*` settings in `experiments/configs/benchmark_example.yaml`; the batch script takes no arguments. For an already-running local CU, run `run_query.py` with the same YAML defaults (or override memory settings via its CLI). The runner discovers the CU PID and launch settings automatically; the response PID/hostname must match the sampled process. The batch loop selects execution mode and starts the CU with each dataset scale. Existing timing results remain compatible.
+Memory collection is controlled by one switch, `memtrack` (default `true`): `benchmark.memtrack` in `experiments/configs/benchmark_example.yaml`, or `--memtrack` / `--no-memtrack` on the `run_query.py` CLI. When on, the runner samples the whole-CU RSS (this section) and also collects the CU's per-operator memory log (see `ram_measurement_per_operator.md`). RSS-only collection is not available; use `--no-memtrack` to disable collection entirely. Collection needs result writing (`--write-benchmark-results`), because the artifacts are stored beside `results.json`, and a CU built with `RAM_TRACKING`.
 
-- Options: `--memory-source auto|smaps_rollup|status`, `--memory-interval-ms 20`, `--memory-baseline-ms 500`, `--memory-tail-ms 500`, `--memory-max-gap-ms` (default: five intervals).
-- `auto` pilots three `smaps_rollup` reads before collection; selects approximate `status:VmRSS` if a pilot read costs more than 25% of the requested interval or access is unavailable. This is a heuristic, not proof of negligible benchmark overhead. The source remains fixed and is saved in metadata.
-- A separate sampling process uses Python `perf_counter_ns` backed by Linux `CLOCK_MONOTONIC`. CU responses provide an explicit operator-clock/monotonic anchor and capture uncertainty. Reject operator mappings outside the submission/response window; preserve native timestamps and the rejection reason.
+The CU writes its log to the file given by `-memlog` (default `memtrack.bin` in the CU working directory). The runner reads the same file via `--memlog` (or `benchmark.memlog`); both values must match. `scripts/run_benchmark_batches.sh` starts the CU with a per-run absolute `-memlog` path and passes it to the runner, so it takes no arguments. For an already-running local CU, run `run_query.py` with the same YAML defaults (or override settings via its CLI). The runner discovers the CU PID and launch settings automatically. The batch loop selects execution mode and starts the CU with each dataset scale. Existing timing results remain compatible.
+
+- Options: `--memtrack/--no-memtrack`, `--memlog <path>`, `--memory-interval-ms 20`, `--memory-baseline-ms 500`, `--memory-tail-ms 500`.
+- A separate sampling process uses Python `perf_counter_ns` backed by Linux `CLOCK_MONOTONIC`.
 - Baseline: median of samples during a 500 ms interval after warmup (or configuration if no warmup). This adds one pause before measured rounds, not one pause per round. Final tail is at least two sampling intervals to bracket final responses.
-- Collection artifacts beside `results.json`: `memory_samples.csv` (bytes and read timestamps) and `memory_summary.json` (metadata, session/plan/round/tail windows, operators, integrals). `results.json` links them; measured query samples also retain plan IDs. Warmup windows remain marked; measured round numbers match `results.json` and restart at 1 after warmup.
-- Integral fields: `integral_mib_seconds`, signed `baseline_integral_mib_seconds`, `average_rss_mib`, and duration. These describe whole-CU RSS during each interval. Invalid coverage produces null integrals with reasons; `sampling_limited` marks windows containing fewer than two samples. Overlapping intervals are not additive.
+- Collection artifacts beside `results.json`: `memory_samples.csv` and `memory_summary.json` (metadata, integrals). `results.json` links them; measured query samples also retain plan IDs. Warmup windows remain marked; measured round numbers match `results.json` and restart at 1 after warmup.
+- Integral fields: `integral_mib_seconds`, `average_rss_mib`, and duration. These describe whole-CU RSS during each interval. Invalid coverage produces null integrals. Overlapping intervals are not additive.
 - Raw CSV is streamed during execution. Collector errors, incomplete plans, and partial data are retained on failures/interruption. Read costs, actual sample spacing, and collector CPU/wall time are recorded. Collection does not import plotting libraries or render figures.
-- Render afterward with `python3 scripts/benchmark_plotting/plot_memory.py /path/to/benchmark-session`. Input may also be `results.json` or `memory_summary.json`. New batches under `benchmarking/plots/memory/` contain `memory.png` and a manifest; original measurements remain unchanged. See `scripts/benchmark_plotting/README.md`.
+- Render afterward with `python3 scripts/benchmark_plotting/plot.py memory --runs /path/to/benchmark-session`. The input is the run directory (it needs `memtrack_events.csv`). New batches under `benchmarking/plots/memory/` contain `memory/{round_1,round_2,mean_rounds_2-N,all_rounds}.png` and a manifest; original measurements remain unchanged. See `scripts/benchmark_plotting/README.md`.
 - Tests: `experiments/.venv/bin/python -m unittest discover -s experiments/tests -v`. Quantifying timing perturbation at SF50/SF100 remains an evaluation task on the benchmark host.
 
 ## Phase 1: CU memory timeline and integral
@@ -36,10 +38,10 @@ Configure collection with `benchmark.measure_memory` and the `memory_*` settings
 Scope: sample whole-CU resident memory and calculate its memory-time integral. Support sequential and concurrent workloads. Allocation/function ownership tracking is deferred.
 
 1. **Target and lifecycle:** pass the CU PID explicitly from the batch launcher to the collector; verify process identity to detect exit/PID reuse. Run collection on the CU host. Start after ingestion/configuration, include warmup and measured rounds, and collect a short configurable tail after final completion. Clean up the collector on success, failure, or interruption.
-2. **Source and sampling:** `smaps_rollup` is a kernel-generated virtual file, not a tool. Its `Rss` field is the reference measurement. Pilot configurable 20–50 ms sampling and measure read cost; a full page-table scan may be expensive for large datasets. If needed, use faster approximate `status:VmRSS` samples with occasional detailed snapshots. Select and record the source explicitly; never silently mix sources. Sampling can miss short changes.
-3. **Timing:** retain actual read-start/read-end timestamps, use the midpoint as the sample time, and schedule against a monotonic clock. Use actual intervals for integration. Align collector and runner markers explicitly; remote hosts and C++ operator clocks require a clock mapping before overlays are valid.
+2. **Source and sampling:** `smaps_rollup` is a kernel-generated virtual file, not a tool. Its `Rss` field is the reference measurement. Sampling can miss short changes.
+3. **Timing:** use the midpoint as the sample time, and schedule against a monotonic clock. Use actual intervals for integration. Align collector and runner markers explicitly.
 4. **Boundaries and IDs:** persist session/round IDs, plan IDs, operator IDs and their intervals. Initially summarize client submission-to-response windows on a compatible clock. Obtain samples bracketing each window; interpolate boundaries, flag gaps/incomplete coverage, and avoid unsupported extrapolation. Operator overlays show overlapping activity, not ownership. Do not sum integrals over overlapping windows.
-5. **Integral and baseline:** convert Linux `kB` values to bytes (1024 bytes/kB); report MiB and MiB·s. Use trapezoidal integration. Save the absolute curve/integral plus a baseline-relative integral. Choose and record a fixed session baseline from a short quiet interval after configuration/warmup; save per-round starting values to expose drift. Preserve signed differences below baseline. Report duration and average memory alongside the integral.
+5. **Integral and baseline:** convert Linux `kB` values to bytes (1024 bytes/kB); report MiB and MiB·s. Use trapezoidal integration. Save the absolute curve/integral. Choose and record a fixed session baseline from a short quiet interval after configuration/warmup. Report duration and average memory alongside the integral.
 6. **Cleanup semantics:** response receipt is not cleanup completion. Keep response windows and the post-response tail distinct; a quiet-looking RSS curve does not prove all buffers were freed. Do not add per-round pauses to sustained benchmarks implicitly.
 7. **Output and validation:** save raw samples, execution markers, source/interval/baseline metadata, and summaries beside existing benchmark results. Plot CU memory with overlapping execution intervals. Compare sampling-enabled/disabled timings and collection costs; verify units and integration on known constant/ramp traces and handle CU exit, missing samples, and permission errors explicitly.
 

@@ -1,0 +1,28 @@
+- level_steps
+    - creates stepping function per operator: list of (t, value)
+    - iterate over events until t and sum them: that is the value at t
+    - outputs list for temporaries + output and output only
+- plan_timeline
+    - build timeline per plan (aggregate over operators)
+    - per operator extract change (delta between value before and after in stepping function)
+    - add all changes as a pair (t, delta) into the same changes list
+    - sort that list by time
+    - iterate over that list and update the current value
+    - add (t, value) to the timeline
+- derive
+    - build a dict with key owner (plan, item) and value another dict
+        - contained dict has:
+            - gross: array of unmerged events
+            - net: array of merged events
+            - temp: temporaries
+        - Iterate over events and fill in based on owner and event Kind
+            - shrinks are added as entry to gross
+            - are added to net with a changed timestamp (matching timestamp of prev alloc)
+    - compute relevant values per operator
+        - compute it's gross and net level function 
+        - compute peak for both
+        - compute the memory integral for both
+        - append their level functions [(t, val)] to steps_by_plan and steps_by_plan_net
+        - get the windows of that plan
+        - create and opeator object containing all that information
+        - compute live bytes at the end of operator

@@ -1,0 +1,38 @@
+# Default configuration. Relative paths are relative to this file; command-line
+# flags override keys one to one (see README).
+timing:
+  baseline:
+    directory: ../../benchmarking/data/materialize_into_join=false/concurrent/2026-11-01T04-30-18Z_sf-100_runs-20_workers-48
+    label: Unmerged
+  comparison:
+    directory: ../../benchmarking/data/materialize_into_join=true/concurrent/2026-11-01T16-06-20Z_sf-100_runs-20_workers-48
+    label: Merged
+  metrics: [total_response_time, plan_duration, operator_work]
+  queries: null
+  plots: [change_ci, rounds, metric_comparison, metric_relationships, duration_exceedance]
+  queries_per_page: 6
+  change_queries_per_page: 13
+  min_ci_n: 10
+  bootstrap:
+    resamples: 10000
+    confidence: 0.95
+    seed: 0
+  # Used only by the cross_scale plot (add it to `plots`).
+  cross_scale:
+    metric: total_response_time
+    scaling_interval: [50, 100]
+    color_limits: [-20, 20]
+    pairs:
+      - baseline: ../../benchmarking/data/materialize_into_join=false/concurrent/2026-11-01T04-17-17Z_sf-2_runs-20_workers-48
+        comparison: ../../benchmarking/data/materialize_into_join=true/concurrent/2026-11-01T15-53-44Z_sf-2_runs-20_workers-48
+      - baseline: ../../benchmarking/data/materialize_into_join=false/concurrent/2026-11-01T04-17-51Z_sf-50_runs-20_workers-48
+        comparison: ../../benchmarking/data/materialize_into_join=true/concurrent/2026-11-01T15-54-17Z_sf-50_runs-20_workers-48
+      - baseline: ../../benchmarking/data/materialize_into_join=false/concurrent/2026-11-01T04-30-18Z_sf-100_runs-20_workers-48
+        comparison: ../../benchmarking/data/materialize_into_join=true/concurrent/2026-11-01T16-06-20Z_sf-100_runs-20_workers-48
+  output_dir: ../../benchmarking/plots/runtime
+
+memory:
+  runs: []
+  plots: [timeline, mean, stacked]
+  color_limits: [-20, 20]  # cross_scale colour range in percent
+  output_dir: ../../benchmarking/plots/memory

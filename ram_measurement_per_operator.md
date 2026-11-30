@@ -1,6 +1,6 @@
 # RAM measurement per operator: methods and decisions
 
-Status: implemented behind `-DRAM_TRACKING=ON` (builds in both modes, not yet run against a workload). Code: `MemTracker.hpp/.cpp`, hooks in `Column.hpp`, `WorkerPool.cpp`, `OperatorDispatcher.cpp`, the operators and `ComputeUnit.cpp` (`-memlog`, `-memlogcap`, `FLUSH_MEMORY_LOG`). Deviation from the sketches: `tracked_allocate` remembers each buffer in a per-thread list, `Column::setDataPtr` adopts it and stores the booked bytes (`trackedBytes`), so bitmask outputs that are not shrunk are freed with the right size. Complements `ram_measurement.md` (plan, Phase 1 RSS timeline) and `ram_measurement_cur_impl.md` (notes on the current Phase-1 code). This file covers **attributing RAM to queries and operators** in the multithreaded compute unit (CU). A glossary is at the bottom.
+Status: implemented behind `-DRAM_TRACKING=ON` (builds in both modes, not yet run against a workload). Code: `MemTracker.hpp/.cpp`, hooks in `Column.hpp`, `WorkerPool.cpp`, `OperatorDispatcher.cpp`, the operators and `ComputeUnit.cpp` (`-memlog`, `-memlogcap`, `FLUSH_MEMORY_LOG`). Deviation from the sketches: `tracked_allocate` remembers each buffer in a per-thread list, `Column::setDataPtr` adopts it and stores the booked bytes (`trackedBytes`), so bitmask outputs that are not shrunk are freed with the right size. Complements `ram_measurement.md` (plan, Phase 1 RSS timeline). This file covers **attributing RAM to queries and operators** in the multithreaded compute unit (CU). A glossary is at the bottom.
 
 ## 1. Project facts that drive the decisions
 
@@ -78,7 +78,7 @@ Three different quantities (also in `ram_measurement.md`):
 ## 4. Chosen approach: A + D in one record per operator
 
 Per operator and per execution, stored together under `(planId, itemId)`:
-- result size, requested capacity, touched bytes (fault delta x 4096), allocation count (number of allocation calls the operator made, a churn indicator: the join hash table alone makes one per inner key),
+- result size and requested capacity (from the event log). The CU measures the thread's minor-fault delta per operator (touched bytes = faults x 4096) but does not send it: no scalar is part of the protobuf,
 - peak live bytes, duration live and bytes retained at the end of the operator (its output) are **derived offline** from the event log, not computed at runtime,
 - an event log: outputs as events `(timestamp, owner, +/- bytes)`, temporaries as level snapshots `(timestamp, owner, tempLive)` taken by a byte-delta trigger. Small allocations are not logged individually but aggregated, because millions of events would reach hundreds of MB.
 
@@ -151,7 +151,7 @@ Optional for more comparable rounds (changes timing, use in separate memory runs
 - Temporaries: counting allocator on the join hash table (optionally `materializedInner`, `result_vec`). It keeps a running `tempLive` and writes level snapshots with a byte-delta trigger into the log. No per-allocation events and no peak counter (the peak is derived offline).
 - Event log timestamps use `CLOCK_MONOTONIC`, the clock of the Python RSS sampler, so no clock mapping is needed. Frees happen after the plan response is sent, so events go to a file or flush point, not into the `PlanResponse`.
 - Flush: rounds are independent, so the runner sends a new configuration action at the end of each round and the CU writes the log to a file then. Sustained workloads (no pause between rounds) need a background flusher instead.
-- New `ExtendedResult` fields: `minorFaults`, `allocationCount`, `requestedBytes` (regenerate the protobufs as in Phase 1). Peak live, duration and retained bytes are derived offline from the event log.
+- No new `ExtendedResult` fields: the per-operator scalars (`minorFaults`, `allocationCount`, `requestedBytes`) are not sent. Peak live, duration and retained bytes are derived offline from the event log.
 - Validation: after `clearCatalog`, the tracked live bytes must return to 0.
 - Size: about 150 lines of new code plus mechanical edits at the allocate/realloc sites.
 
@@ -196,7 +196,7 @@ Many operators allocate an output for the worst case and shrink it to the result
 - `buf` is a global counter (`nextBufId`, 0 = none), so an id is never reused, also when one operator runs on several threads. `ThreadCtx::booked` keeps the id next to the pointer, so a shrink finds its `Alloc` even if `realloc` moved the block. The id exists only to pair the two events offline.
 - Route A (as allocated): `Alloc` and `Shrink` at their own timestamps. Shows the worst-case spike. Output: `peak_bytes`, `integral_mib_seconds`, plan `timeline`.
 - Route B (net): each `Shrink` is moved to the timestamp of its `Alloc`, so the buffer counts as its final size from the start. Output: `peak_bytes_net`, `integral_mib_seconds_net`, plan `timeline_net`.
-- `shrunk_bytes` = A minus B per operator: reserved, never needed. A `Shrink` whose `Alloc` is older than the session stays at its own time.
+- A `Shrink` whose `Alloc` is older than the session stays at its own time.
 - Both routes are virtual capacity. Neither is RSS (see below). `Free` books the final size, so it needs no id.
 
 ### Temporaries reserved for the worst case
@@ -231,7 +231,7 @@ Three different numbers:
 - **malloc chunk**: what the allocator reserves. For glibc a 24-byte request is a 32-byte chunk (8-byte header, 16-byte rounding). Blocks above the mmap threshold are rounded up to whole pages plus a header. `malloc_usable_size` does not show the chunk: it returns 24 for the 24-byte request, so the chunk is about `usable + 8`. A hash-table node (`pair<const K, size_t>` plus next pointer, 24 bytes) thus costs 32 bytes. Measured with 4M unique keys: 40 bytes per key in RSS (8 bucket + 32 node), while requested bytes give 32.
 - **RSS**: only touched, resident pages. A `reserve` or the tail of a shrunk block is virtual until written. Freed heap memory is often not returned (fragmentation, trim threshold, per-thread arenas, dynamic mmap threshold). The chunk size is closer to what malloc holds, but still not RSS.
 
-Consequence: route A and B for outputs are requested capacity (large blocks, the header does not matter). Route B is closer to what is used, `minorFaults` shows what became resident, and the RSS sampler stays the ground truth.
+Consequence: route A and B for outputs are requested capacity (large blocks, the header does not matter). Route B is closer to what is used, the minor-fault delta (recorded in `OperatorScope`, not sent) shows what became resident, and the RSS sampler stays the ground truth.
 
 Temporaries (`CountingAllocator`) are counted as chunks. `init()` measures the real chunk size once (`detectChunkMode`: 256 blocks in a row, the most frequent distance between neighbours) and checks two models against it, cheapest first: `Formula` (request + 8, rounded up to 16, at least 32) and `Usable` (`malloc_usable_size + 8`). The first one that matches all probe sizes is used for the whole run, so allocate and free always count the same. If none matches or the heap gives no clear measurement, `Requested` is used and a warning is logged (a hash table is then about 20% low). The chosen mode is only logged, not written to the memory log. Not covered: blocks above the mmap threshold (header 16 bytes, page rounding, negligible for MiB-sized blocks) and worker arenas (probed on the main thread only).
 
@@ -316,28 +316,26 @@ Why the measurement is trustworthy although adjacency is not guaranteed: `blocks
 ### Personal notes and Understanding
 - One Thread Context (ThreadCtc) object per thread
     - containing
-        - allocation count: number of allocations performed
-        - allocation bytes: number of bytes requested fo rallocation
         - tempLive: currently allocated bytes held by *temporary* containers
         - Also `owner`, the `(plan, item)` of the operator currently running on this thread.
     - Is initialized and reset by Operator scope
 - OperatorScope encloses one operator call
     - Performing Thread Context (ThreadCtx) reset and initalization (Owner and faults_0) upfront
         - faults0_ is initial value of page faults
-    - WorkItem enrichment in the end (including fault-delta computation)
+    - finish() writes the end snapshot. The fault delta is not sent in the response (faults0_ is kept, nothing reads it yet)
     - tracked_allocate, tracked_shrink: wrapper around alloc and realloc using low level helpers to document
     - onAlloc
         - Helper for tacked_allocate
-        - increases allocation count, allocation bytes, and adds a record for the number of bytes allocated the point in time
+        - books the buffer to the running operator and adds a record for the number of bytes allocated at that point in time
     - onFree
         - Called from `~Column` when an output buffer is freed, often long after the operator ended. A shrink records its own `-(oldBytes - newBytes)` event (the TODO)
         - Not using ctx.owner because `~Column` runs on whichever thread drops the last reference, typically the worker handling `OP_RESULT` in `onFinish` at plan end. Most intermediate columns have been created and are therefore owned by other operators. Therefore for onFree these owners need to be used and not ctx.owner.
     - onTempAlloc
         - Updates allocation data in case of a temporary allocation 
-        - updates allocationCount, tempLive and tempPeak
-            - Now: updates `allocationCount` and `tempLive`, and writes a snapshot when `tempLive` moved by the byte-delta since the last one. It does not touch `requested`.
+        - updates tempLive and tempPeak
+            - Now: updates `tempLive` and writes a snapshot when `tempLive` moved by the byte-delta since the last one.
     - onTempFree
-        - Simlar to onTempAlloc, but does not affect allocationCount
+        - Simlar to onTempAlloc
     - record
         - Saves the sample: `(timestamp, plan, item, delta bytes)`
         - used by onAlloc, onFree, onTempAlloc, onTempFree
@@ -395,7 +393,7 @@ The split is by **lifetime**, not by size or type. A temporary can be hundreds o
 | Number of allocations | Few (about one or two per output column) | Huge (one per hash-table node, millions) |
 | Everything known at operator end? | No, the free comes later | Yes |
 | Tracking | One event per allocation, free and shrink, each with an owner | One running counter (`tempLive`) plus level snapshots (byte-delta trigger), no per-allocation events |
-| Counted in | `requested`, `allocationCount`, event log | `allocationCount`, level snapshots |
+| Counted in | event log | level snapshots |
 
 - Outputs need events and an owner because the free happens elsewhere and later, so the occupancy over time spans several operators.
 - Temporaries need the level over time, not per-allocation events. At the end of the operator everything is freed, so a plain allocated-minus-freed total would show zero. Events would be unaffordable at millions of allocations, but a snapshot per `kTempDelta` bytes of change is not.
@@ -467,7 +465,6 @@ struct Event { uint64_t t_ns; uint32_t plan, item; int64_t value; Kind kind; };
 
 struct ThreadCtx {
     Owner owner;                  // set by OperatorScope
-    uint64_t allocCount = 0, requested = 0;
     int64_t tempLive = 0, tempLogged = 0;   // temp bytes now / at the last snapshot (counting allocator)
 };
 inline thread_local ThreadCtx ctx;       // global name, one copy per thread
@@ -477,7 +474,7 @@ constexpr int64_t kTempDelta = 8 << 20;   // snapshot when tempLive moved by 8 M
 void record(Owner o, int64_t value, Kind k = Kind::Delta);   // CLOCK_MONOTONIC stamp, append to the sink (=the log: (ti)
 // body: see MemTracker.cpp below
 
-inline void onAlloc(size_t bytes) { ++ctx.allocCount; ctx.requested += bytes; record(ctx.owner, +int64_t(bytes)); }
+inline void onAlloc(size_t bytes) { record(ctx.owner, +int64_t(bytes)); }
 inline void onFree(Owner o, size_t bytes) { record(o, -int64_t(bytes)); }   // any thread
 
 inline void maybeSnapshot() {             // byte-delta trigger, called after every change of tempLive
@@ -486,7 +483,7 @@ inline void maybeSnapshot() {             // byte-delta trigger, called after ev
         ctx.tempLogged = ctx.tempLive;
     }
 }
-inline void onTempAlloc(size_t b) { ctx.tempLive += int64_t(b); ++ctx.allocCount; maybeSnapshot(); }
+inline void onTempAlloc(size_t b) { ctx.tempLive += int64_t(b); maybeSnapshot(); }
 inline void onTempFree(size_t b)  { ctx.tempLive -= int64_t(b); maybeSnapshot(); }
 
 class OperatorScope {                                    // ONE place for all operators
@@ -496,13 +493,8 @@ class OperatorScope {                                    // ONE place for all op
         ctx.owner = {wi.planid(), wi.itemid()};
         record(ctx.owner, 0, Kind::TempLevel);           // start snapshot
     }
-    void finish(WorkResponse& r) {
+    void finish() {
         record(ctx.owner, ctx.tempLive, Kind::TempLevel);   // end snapshot (should be 0)
-        if (!r.has_extendedresult()) return;             // only when the benchmark asked for it
-        auto* e = r.mutable_extendedresult();
-        e->set_minorfaults(minorFaults() - faults0_);    // x 4096 in the analysis
-        e->set_allocationcount(ctx.allocCount);
-        e->set_requestedbytes(ctx.requested);
     }
     ~OperatorScope() { ctx = ThreadCtx{}; }              // later work on this thread is not attributed to this operator
    private:
@@ -619,7 +611,7 @@ void flush(FILE* f) {      // end of a round: no operator is running
 
 
 
-## 9. Python side: design draft (not implemented)
+## 9. Python side: design draft
 
 Scope: only `experiments/run_query.py` and `utils/memory.py` use the tracking. The other experiment scripts stay untouched. Decisions: the derived data goes into the existing `memory_summary.json` (next to `results.json`, one per run directory), the raw events go next to it as CSV like the RSS samples.
 
@@ -628,7 +620,7 @@ Scope: only `experiments/run_query.py` and `utils/memory.py` use the tracking. T
 ```
 CU (RAM_TRACKING)                          runner (run_query.py)                       run directory
  events in RAM  --FLUSH_MEMORY_LOG-->  wait for the ack "flush #N"  -->  CU's -memlog file (header + events)
- ExtendedResult (faults, allocs, bytes) --PlanResponse--> MemorySession.complete_plan
+ ExtendedResult (timings, row count) --PlanResponse--> MemorySession.complete_plan
                                            MemorySession.finish: read the file, drop events older than the session
                                              -> memtrack_events.csv   (raw, converted)
                                              -> memory_summary.json   (+ key "operator_tracking")
@@ -640,11 +632,11 @@ CU (RAM_TRACKING)                          runner (run_query.py)                
 ```
 experiments/
   start_rubi_cu.sh            + -memlog <path> [-memlogcap <n>]
-  run_query.py                + --memtrack flag, flush after each round, early HasField check
+  run_query.py                + --memtrack flag, flush after each round
   proto/*_pb2.py              regenerated with generate_python_proto.sh
   utils/
     util.py                   unchanged (create_configuration_item already works for FLUSH_MEMORY_LOG)
-    memory.py                 MemorySession: memlog path, ack-based flush_cu_log(), extra native_operators fields, merge into summary
+    memory.py                 MemorySession: memlog path, ack-based flush_cu_log(), merge into summary
     memtrack.py               NEW: read events, derive per-operator numbers and per-plan timeline
   tests/
     test_memtrack.py          NEW: synthetic event streams (peak, integral, free-to-zero, dropped)
@@ -660,7 +652,7 @@ benchmarking/data/<variant>/<mode>/<run>/
 ```python
 parser.add_argument('--memtrack', action=argparse.BooleanOptionalAction,
                     default=benchmark_defaults.get('memtrack', False),
-                    help='Per-operator memory tracking; needs --measure-memory and a CU built with RAM_TRACKING.')
+                    help='Measure process RSS and per-operator memory tracking; needs CU built with RAM_TRACKING.')
 parser.add_argument('--memlog', default=benchmark_defaults.get('memlog', 'memtrack.bin'),
                     help='Same value as the CU flag -memlog (relative to the CU working directory).')
 
@@ -668,7 +660,6 @@ parser.add_argument('--memlog', default=benchmark_defaults.get('memlog', 'memtra
 if args.memtrack:
     memory.enable_tracking(args.memlog, client, src_uuid, tgt_uuid)   # resolves the path, registers the reply callback once
 
-# after memory.complete_round(...):
 if args.memtrack:
     memory.flush_cu_log()
 ```
@@ -678,7 +669,7 @@ if args.memtrack:
 ```python
 # MemorySession
 def enable_tracking(self, memlog: str, client, src_uuid, tgt_uuid):
-    # The CU runs on this host (checked via computeUnitHost), so its cwd tells where the relative path lands.
+    # The CU runs on this host, so its cwd tells where the relative path lands.
     self.memlog_path = Path(f'/proc/{self.pid}/cwd').resolve() / memlog
     self.tracking = True
     self.session_start_ns = time.perf_counter_ns()      # events older than this belong to an earlier session
@@ -716,16 +707,6 @@ def flush_cu_log(self, timeout=30):
     elif self._flush_failed:
         self.metadata['errors'].append('CU reported: memory log flush failed')
 
-# complete_plan: extra fields per operator (unset when the CU has no tracking)
-if self.tracking and any(not i.HasField('minorFaults') for i in response.extendedResults):
-    raise RuntimeError('--memtrack set, but the CU sends no tracking data: build it with -DRAM_TRACKING=ON')
-window['native_operators'] = [{
-    'operator_id': i.itemId, 'start': i.start, 'end': i.end, 'row_count': i.rowCount,
-    'minor_faults': i.minorFaults if i.HasField('minorFaults') else None,
-    'allocation_count': i.allocationCount if i.HasField('allocationCount') else None,
-    'requested_bytes': i.requestedBytes if i.HasField('requestedBytes') else None,
-} for i in response.extendedResults]
-
 # finish(): after the tail wait, one more flush for the late frees, then
 if self.tracking:
     self.flush_cu_log()
@@ -733,7 +714,6 @@ if self.tracking:
     memtrack.write_csv(events, self.directory / 'memtrack_events.csv')
     document['operator_tracking'] = memtrack.derive(events, self.plans)
 document['interpretation'] = (
-    'windows/operators: whole-CU RSS, integrals of overlapping intervals are not additive. '
     'operator_tracking: requested capacity attributed to the producing operator (virtual, not RSS).')
 ```
 
@@ -823,11 +803,9 @@ def plan_timeline(plan, step_lists, max_points=2000):
 }
 ```
 
-The touched/requested numbers stay in `windows[].native_operators` (`minor_faults`, `allocation_count`, `requested_bytes`). Merging by `(plan_id, operator_id)` is done offline in the plotting code.
-
 ### Checks the runner must do
 
-- First plan response without `minorFaults` while `--memtrack` is set: abort with "CU not built with RAM_TRACKING".
+- `FLUSH_MEMORY_LOG` not acknowledged while `--memtrack` is set: reported as an error ("CU without RAM_TRACKING?").
 - `events_dropped > 0`: mark the run invalid, increase `-memlogcap`.
 - `live_bytes_at_plan_end != 0` for a plan whose table was dropped: accounting bug or a flush before the late frees, report it.
 - Run `--memtrack` and a normal run separately for the overhead comparison (section 7).

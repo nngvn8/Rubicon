@@ -1,0 +1,21 @@
+- Hove to average plot lines
+    - Pick anchors: round start/end, plan start end (not operator!)
+    - Compute averages across those anchors (anchors are unique, e.g. 2-1 start seconds join). This is effectively done by averaging by position
+    - Map per round: anchor to averaged anchor
+    - For each round map RSS the same way
+        - use np.interp(p, xp, fp) for that
+            - xp list, fp list such that xp -> fp
+            - t is in same domain as xp and we also map it into domain of fp
+            - times are then shifted the same way per round as averages have been shifted
+            - We call this warped
+            - We can still consider the map of warped to rss value
+        - now define a grid of 20 ms from first to last mean anchor. We call that grid axis
+        - now use np.interp(grid, warp, rss_values) 
+            - uses the existing map of warp -> rss_values (where we shifted the domain vlaues a bit with the previous np.interp())
+        - Now we can average on the 20 ms grid
+    - For each round in alloctracing do the same
+        - we have samples at times
+        - we build the step function from that: time -> memory at that time
+        - sample that stepping function at the steps in warped
+            - supposedly done by build_trace
+        - we then use the grid to interpolate the values at grid level to be able to average
