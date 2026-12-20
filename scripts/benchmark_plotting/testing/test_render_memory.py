@@ -19,11 +19,16 @@ class RenderMemorySmokeTests(unittest.TestCase):
             figure = render_memory.render_memory({"trace": trace, "title": "t", "stacked": stacked, "max_gap_s": 0.1})
             self.assertEqual(len(figure.axes), axes)
 
-    def test_cross_scale_draws_with_missing_cell(self):
+    def test_cross_scale_draws_deviation_and_spread_with_missing_cell(self):
         matrix = np.array([[10.0, np.nan]])
-        figure = render_memory.render_cross_scale({"key": "peak", "matrices": {"sequential": ([2, 50], matrix)},
-                                                   "queries": ["q1-1_1.pb"], "limits": (-20, 20)})
-        self.assertGreaterEqual(len(figure.axes), 1)
+        for key, panels, limits, operators in (("peak", [("Sequential", [2, 50], matrix)], (-20, 20), None),
+                                               ("integral_spread", [("Sequential, merged (n=10)", [2, 50], matrix)] * 2,
+                                                (0, 50), ["MATERIALIZE", "HASHJOIN_MAT"]),
+                                               ("integral_diff", [("Sequential", [2, 50], np.array([[-4000.0, np.nan]]))],
+                                                (-4000, 4000), None)):
+            data = {"key": key, "panels": panels, "queries": ["q1-1_1.pb"], "limits": limits, "operators": operators}
+            with self.subTest(key=key):
+                self.assertEqual(len(render_memory.render_cross_scale(data).axes), len(panels) + 1)
 
     def test_overview_draws_with_one_and_two_scale_factors(self):
         runs = {2: {"q1-1_1.pb": {"retained": 1.0, "peak": 4.0}}, 50: {"q1-1_1.pb": {"retained": 25.0, "peak": 100.0}}}

@@ -2,7 +2,7 @@
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.colors import LogNorm, TwoSlopeNorm
+from matplotlib.colors import LogNorm, Normalize, SymLogNorm, TwoSlopeNorm
 import numpy as np
 
 from helpers.naming import query_label
@@ -12,6 +12,7 @@ plt.rcParams["figure.max_open_warning"] = 0
 
 OVERVIEW_METRICS = (("retained", "Footprint (sum of retained output bytes)", "C2"),
                     ("peak", "Peak requested capacity (upper bound)", "C3"))
+CROSS_UNITS = {"peak": "MiB", "integral": "MiB·s", "average": "MiB"}
 CROSS_TITLES = {
     "peak": ("Peak estimated memory", "peak of the plan"),
     "integral": ("Estimated memory integral", "integral over the plan window"),
@@ -126,31 +127,63 @@ def render_overview(data: dict):
 
 
 def render_cross_scale(data: dict):
-    # One deviation matrix per execution mode (sequential left, concurrent right): query by scale factor.
-    title, definition = CROSS_TITLES[data["key"]]
-    queries = data["queries"]
+    # One matrix per panel, query by scale factor: merged-vs-non-merged deviation per mode, or spread per run.
+    key = data["key"]
+    spread, difference = key.endswith("_spread"), key.endswith("_diff")
+    metric = key.removesuffix("_spread").removesuffix("_diff")
+    title, definition = CROSS_TITLES[metric]
+    unit = CROSS_UNITS[metric]
+    queries, panels = data["queries"], data["panels"]
     lower, upper = data["limits"]
-    modes = [mode for mode in ("sequential", "concurrent") if mode in data["matrices"]]
-    cmap = plt.get_cmap("RdBu_r").copy()
+
+    # Deviation diverges around 0 (blue = merged uses less); spread starts at 0; absolute differences span several
+    # orders of magnitude over the scale factors, so their colours are logarithmic beyond 1 unit.
+    cmap = plt.get_cmap("Reds" if spread else "RdBu_r").copy()
     cmap.set_bad("#eeeeee")
-    figure, axes = plt.subplots(1, len(modes), figsize=(5.5 * len(modes) + 1.5, max(5, 0.48 * len(queries) + 2.5)),
+    if spread:
+        norm = Normalize(vmin=lower, vmax=upper)
+    elif difference:
+        norm = SymLogNorm(linthresh=1.0, vmin=lower, vmax=upper)
+    else:
+        norm = TwoSlopeNorm(vmin=lower, vcenter=0, vmax=upper)
+    figure, axes = plt.subplots(1, len(panels), figsize=(5.5 * len(panels) + 1.5, max(5, 0.48 * len(queries) + 2.5)),
                                 sharey=True, squeeze=False)
     axes = axes[0]
-    for axis, mode in zip(axes, modes):
-        scale_factors, matrix = data["matrices"][mode]
-        image = axis.imshow(np.ma.masked_invalid(matrix), aspect="auto", cmap=cmap,
-                            norm=TwoSlopeNorm(vmin=lower, vcenter=0, vmax=upper))
+
+    # Cells with their value; white text on strong colours.
+    for axis, (panel_title, scale_factors, matrix) in zip(axes, panels):
+        image = axis.imshow(np.ma.masked_invalid(matrix), aspect="auto", cmap=cmap, norm=norm)
         axis.set_xticks(range(len(scale_factors)), [f"SF {scale}" for scale in scale_factors])
         axis.set_yticks(range(len(queries)), [query.removesuffix(".pb") for query in queries])
         for row in range(len(queries)):
             for column in range(len(scale_factors)):
                 value = matrix[row, column]
-                strong = np.isfinite(value) and (value > 0.6 * upper or value < 0.6 * lower)
-                axis.text(column, row, f"{value:+.1f}%" if np.isfinite(value) else "N/A", ha="center", va="center",
-                          color="white" if strong else "#17212b")
-        axis.set_title(mode.capitalize())
-    figure.colorbar(image, ax=list(axes), fraction=0.03, pad=0.02, extend="both").set_label(
-        "Deviation (%) · colors clipped at limits")
-    figure.suptitle(f"{title}: merged vs non-merged materialization (median over rounds; {definition})\n"
-                    "Negative (blue) = merged uses less; positive (red) = merged uses more")
+                if difference:
+                    strong = np.isfinite(value) and abs(value) > 1 and np.log10(abs(value)) > 0.6 * np.log10(upper)
+                    text = f"{value:+,.0f}" if abs(value) >= 10 else f"{value:+.1f}"
+                else:
+                    strong = np.isfinite(value) and (value > 0.6 * upper or value < 0.6 * lower)
+                    text = f"{value:.1f}%" if spread else f"{value:+.1f}%"
+                text = text if np.isfinite(value) else "N/A"
+                axis.text(column, row, text, ha="center", va="center", color="white" if strong else "#17212b")
+        axis.set_title(panel_title)
+
+    # Colour bar and title; the operator line only when the metric covers selected operators instead of the plan.
+    if difference:
+        label = f"Merged − non-merged ({unit}) · symmetric log scale"
+        heading = (f"{title}: merged − non-merged materialization, absolute (median over rounds; {definition})\n"
+                   f"Values in {unit}. Negative (blue) = merged uses less; positive (red) = merged uses more")
+    elif spread:
+        label = "Spread (%) · colors clipped at limit"
+        heading = (f"{title}: spread over the measured rounds, (max − min) / median ({definition})\n"
+                   "n = measured rounds per run; the range grows with n")
+    else:
+        label = "Deviation (%) · colors clipped at limits"
+        heading = (f"{title}: merged vs non-merged materialization (median over rounds; {definition})\n"
+                   "Negative (blue) = merged uses less; positive (red) = merged uses more")
+    if data["operators"]:
+        heading += f"\nOperators: {', '.join(data['operators'])} (sum of their estimate curves)"
+    extend = "max" if spread else "neither" if difference else "both"
+    figure.colorbar(image, ax=list(axes), fraction=0.03, pad=0.02, extend=extend).set_label(label)
+    figure.suptitle(heading)
     return figure

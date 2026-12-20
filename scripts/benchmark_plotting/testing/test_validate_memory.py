@@ -95,6 +95,15 @@ class ValidateMemoryTests(unittest.TestCase):
             with self.subTest(name), self.assertRaises(ValueError):
                 validate.validate_memory_loaded(runs, plots)
 
+    def test_cross_scale_settings_need_known_names_and_plan_structure(self):
+        run = make_run(plans=[make_plan(1, 1, 5)])
+        cases = (("unknown metric", {"metrics": ["median"], "operators": None}),
+                 ("unknown operator", {"metrics": ["peak"], "operators": ["JOIN"]}),
+                 ("no plan_structure.json", {"metrics": ["peak"], "operators": ["MATERIALIZE"]}))
+        for name, cross_scale in cases:
+            with self.subTest(name), self.assertRaises(ValueError):
+                validate.validate_memory_loaded([run], ["timeline", "cross_scale"], cross_scale)
+
     def test_mean_view_skipped_with_one_round(self):
         notices.take_notices()
         plans = [make_plan(1, 1, 5)]

@@ -34,5 +34,15 @@ timing:
 memory:
   runs: []
   plots: [timeline, mean, stacked]
-  color_limits: [-20, 20]  # cross_scale colour range in percent
+  # Used only by the cross_scale plot (add it to `plots`).
+  cross_scale:
+    # Operator kinds whose summed estimate curves are measured, e.g. [MATERIALIZE, HASHJOIN, HASHJOIN_MAT]
+    # (names of helpers/structures.py OperatorName; needs plan_structure.json); null = the whole plan.
+    operators: null
+    # peak, integral, average: merged vs non-merged deviation of the median over the measured rounds.
+    # <metric>_diff: merged - non-merged of these medians, absolute (MiB or MiB*s).
+    # <metric>_spread: (max - min) / median over the measured rounds, per run.
+    metrics: [peak, integral, average]
+    color_limits: [-20, 20]  # deviation colour range in percent
+    spread_limits: [0, 50]  # spread colour range in percent
   output_dir: ../../benchmarking/plots/memory
