@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 
 from helpers.naming import natural_key
-from helpers.structures import Curve, MemoryRun, OperatorKey, OperatorSegment, Plan, PlanBar, Trace
+from helpers.structures import Curve, MemoryRun, OperatorKey, OperatorName, OperatorSegment, Plan, PlanBar, Trace
 
 ALLOC, SHRINK, FREE, TEMP, DROPPED = 0, 1, 2, 3, 4
 MIB = 1024 ** 2
@@ -170,15 +170,35 @@ def estimate_curve(step_t: list, step_levels: list, ramps: list[tuple]) -> tuple
     for start, end, size in ramps:
         ramp_levels += np.interp(times, [start, end], [0, size])
 
-    # Points come out in time order; a step time gets its before point first.
+    return corner_points(times, befores + ramp_levels, afters + ramp_levels)
+
+
+def corner_points(times: np.ndarray, befores: np.ndarray, afters: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    # Points in time order; a corner with a jump gets a before point followed by a after point to apply vertical jump
     point_t, point_values = [], []
-    for t, before, after, ramp_level in zip(times, befores, afters, ramp_levels):
+    for t, before, after in zip(times, befores, afters):
         if before != after:
             point_t.append(t)
-            point_values.append(before + ramp_level)
+            point_values.append(before)
         point_t.append(t)
-        point_values.append(after + ramp_level)
+        point_values.append(after)
     return np.array(point_t), np.array(point_values, dtype=float)
+
+
+def summed_estimate(curves: list[Curve]) -> tuple[np.ndarray, np.ndarray]:
+    # Sum of estimate curves on the union of their corners; a jump of any curve stays a vertical jump of the sum.
+    times = np.unique(np.concatenate([curve.estimate_t for curve in curves]))
+    befores, afters = np.zeros(len(times)), np.zeros(len(times))
+    for curve in curves:
+        # After a corner: np.interp takes the last of equal times, the level after a jump; 0 before the curve.
+        after = np.interp(times, curve.estimate_t, curve.estimate, left=0.0)
+
+        # Before a corner: the first of equal times where the curve has a point there; elsewhere it is continuous.
+        index = np.minimum(np.searchsorted(curve.estimate_t, times, side="left"), len(curve.estimate_t) - 1) # inserted at len(curve) gets mapped to len(curve) - 1
+        on_point = curve.estimate_t[index] == times # if global is between to local (5 between 0, 10, gets mapped to 10), then 5 != 10
+        befores += np.where(on_point, curve.estimate[index], after)
+        afters += after
+    return corner_points(times, befores, afters)
 
 
 def build_trace(run: MemoryRun, plans: dict[int, Plan], start_ns: int, end_ns: int, pad_ns: int = int(0.5e9)) -> Trace:
@@ -308,31 +328,59 @@ def prepare_overview(runs: list[MemoryRun], memory: dict) -> list[tuple]:
     return figures
 
 
-def plan_cross_metrics(run: MemoryRun) -> dict:
-    # Median over the measured rounds of peak, integral and average of the estimate curve, per query.
-    # Units: MiB, MiB*s, MiB. The integral covers the plan window only.
+def window_metrics(times: np.ndarray, levels: np.ndarray, start_ns: int, end_ns: int) -> tuple[float, float, float]:
+    # Peak, integral and average of an estimate curve; MiB, MiB*s, MiB. The integral covers the window only.
+    # The curve's own points inside the window (both points of a jump, so it stays vertical) plus the line's
+    # values at both window edges, integrated by the trapezoid rule. Points on an edge are kept: the extra edge
+    # point only adds a zero-width trapezoid. Times relative to the window start keep nanosecond precision.
+    times = times - start_ns
+    duration_ns = end_ns - start_ns
+    inside = (times >= 0) & (times <= duration_ns)
+    grid = np.concatenate(([0], times[inside], [duration_ns])).astype(float)
+    grid_levels = np.concatenate(([np.interp(0, times, levels, left=0.0)], levels[inside],
+                                  [np.interp(duration_ns, times, levels, left=0.0)]))
+    integral = float(np.trapz(grid_levels, grid)) / 1e9 / MIB
+    return levels.max() / MIB, integral, integral / (duration_ns / 1e9)
+
+
+def plan_cross_metrics(run: MemoryRun, operators: set[OperatorName] | None) -> dict:
+    # Peak, integral and average per query, one value per measured round, over the plan window.
+    # operators None: the plan's own estimate; else the summed estimates of its operators of these kinds.
     per_query = {}
     for plan_id, plan in run.measured_plans.items():
-        curve = run.plan_curves.get(plan_id)
-        if curve is None:
-            continue
+        # The plan curve, or the sum of the selected operators' curves; plans without any are left out.
+        if operators is None:
+            curve = run.plan_curves.get(plan_id)
+            if curve is None:
+                continue
+            times, levels = curve.estimate_t, curve.estimate
+        else:
+            keys = [OperatorKey(plan_id, item) for item, operator in plan.operators.items() if operator.name in operators]
+            curves = [run.operator_curves[key] for key in keys if key in run.operator_curves]
+            if not curves:
+                continue
+            times, levels = summed_estimate(curves)
 
-        # The curve's own points inside the window (both points of a jump, so it stays vertical) plus the line's
-        # values at both window edges, integrated by the trapezoid rule. Points on an edge are kept: the extra edge
-        # point only adds a zero-width trapezoid. Times relative to the window start keep nanosecond precision.
-        times, levels = curve.estimate_t - plan.start_ns, curve.estimate
-        duration_ns = plan.end_ns - plan.start_ns
-        inside = (times >= 0) & (times <= duration_ns)
-        grid = np.concatenate(([0], times[inside], [duration_ns])).astype(float)
-        grid_levels = np.concatenate(([np.interp(0, times, levels, left=0.0)], levels[inside],
-                                      [np.interp(duration_ns, times, levels, left=0.0)]))
-        integral = float(np.trapz(grid_levels, grid)) / 1e9 / MIB
+        # Metrics of this round.
+        peak, integral, average = window_metrics(times, levels, plan.start_ns, plan.end_ns)
         values = per_query.setdefault(plan.query, {"peak": [], "integral": [], "average": []})
-        values["peak"].append(levels.max() / MIB)
+        values["peak"].append(peak)
         values["integral"].append(integral)
-        values["average"].append(integral / (duration_ns / 1e9))
-    return {query: {key: statistics.median(values) for key, values in metrics.items()}
-            for query, metrics in per_query.items()}
+        values["average"].append(average)
+    return per_query
+
+
+def plan_cross_metrics_statistics(run: MemoryRun, operators: set[OperatorName] | None = None) -> dict:
+    # Per query: median over the measured rounds of each metric, and its spread <metric>_spread in percent,
+    # (max - min) / median over the rounds; NaN without a positive median.
+    metrics_stats = {}
+    for query, values_by_key in plan_cross_metrics(run, operators).items():
+        metrics_stats[query] = {}
+        for key, values in values_by_key.items():
+            median = statistics.median(values)
+            metrics_stats[query][key] = median
+            metrics_stats[query][f"{key}_spread"] = 100 * (max(values) - min(values)) / median if median > 0 else np.nan
+    return metrics_stats
 
 
 def deviation_matrix(runs: dict, queries: list[str], scale_factors: list[int], key: str) -> np.ndarray:
@@ -347,25 +395,71 @@ def deviation_matrix(runs: dict, queries: list[str], scale_factors: list[int], k
     return matrix
 
 
-def prepare_cross_scale(runs: list[MemoryRun], memory: dict) -> list[tuple]:
-    # Metrics per mode, mat_merging.into_join and scale factor.
-    runs_by_mode = {}
-    for run in runs:
-        by_merging = runs_by_mode.setdefault(run.execution_mode, {False: {}, True: {}})
-        by_merging[run.merged_into_join][int(run.scale_factor)] = plan_cross_metrics(run)
+def difference_matrix(runs: dict, queries: list[str], scale_factors: list[int], key: str) -> np.ndarray:
+    # merged - non-merged per query (rows) and scale factor (columns), in the metric's unit; NaN where one is missing.
+    return (value_matrix(runs[True], queries, scale_factors, key)
+            - value_matrix(runs[False], queries, scale_factors, key))
 
-    # Queries: union over all runs, in natural order.
+
+def value_matrix(scales: dict, queries: list[str], scale_factors: list[int], key: str) -> np.ndarray:
+    # The metric of one run per query (rows) and scale factor (columns); NaN where it is missing.
+    matrix = np.full((len(queries), len(scale_factors)), np.nan)
+    for column, scale in enumerate(scale_factors):
+        for row, query in enumerate(queries):
+            matrix[row, column] = scales[scale].get(query, {}).get(key, np.nan)
+    return matrix
+
+
+def prepare_cross_scale(runs: list[MemoryRun], memory_conf: dict) -> list[tuple]:
+    # Metrics of the plans or of the configured operator kinds, per mode, mat_merging.into_join and scale factor.
+    settings = memory_conf["cross_scale"]
+    operators = {OperatorName[name] for name in settings["operators"]} if settings.get("operators") else None
+    runs_by_mode, rounds = {}, {}
+    for run in runs:
+        # runs_by_mode; dict: mode -> merged -> scale -> query -> metrics
+        # by_merging: dict: merged -> scale factor -> query -> metrics
+        by_merging = runs_by_mode.setdefault(run.execution_mode, {False: {}, True: {}})
+        by_merging[run.merged_into_join][int(run.scale_factor)] = plan_cross_metrics_statistics(run, operators)
+        rounds.setdefault((run.execution_mode, run.merged_into_join), set()).add(run.measured_rounds)
+
+    # Queries: union over all runs, in natural order; modes in a fixed order.
     queries = sorted({query for by_merging in runs_by_mode.values() for scales in by_merging.values()
                       for metrics in scales.values() for query in metrics}, key=natural_key)
+    modes = [mode for mode in ("sequential", "concurrent") if mode in runs_by_mode]
 
-    # One figure per metric, with one deviation matrix per execution mode.
+    # One figure per metric. Spread: one matrix per mode and mat_merging. Others: merged vs non-merged per mode,
+    # relative (<metric>) or absolute (<metric>_diff).
     figures = []
-    for key in ("peak", "integral", "average"):
-        matrices = {}
-        for mode, by_merging in runs_by_mode.items():
+    for key in settings["metrics"]:
+        metric = key.removesuffix("_diff")
+        panels = []
+        for mode in modes:
+            by_merging = runs_by_mode[mode]
             scale_factors = sorted(by_merging[False])
-            matrices[mode] = (scale_factors, deviation_matrix(by_merging, queries, scale_factors, key))
+            
+            # In each case we pass through the key to build matrices respective content
+            if key.endswith("_spread"):
+                for merged in (False, True):
+                    counts = "/".join(str(count) for count in sorted(rounds[(mode, merged)]))
+                    title = f"{mode.capitalize()}, {'merged' if merged else 'non-merged'} (n={counts})"
+                    panels.append((title, scale_factors, value_matrix(by_merging[merged], queries, scale_factors, key)))
+            elif key.endswith("_diff"):
+                panels.append((mode.capitalize(), scale_factors,
+                               difference_matrix(by_merging, queries, scale_factors, metric)))
+            else:
+                panels.append((mode.capitalize(), scale_factors, deviation_matrix(by_merging, queries, scale_factors, key)))
+
+        # Colour limits: configured percentages; absolute differences symmetric around 0 up to the largest magnitude.
+        if key.endswith("_spread"):
+            limits = settings["spread_limits"]
+        elif key.endswith("_diff"):
+            magnitudes = [np.nanmax(np.abs(matrix)) for _, _, matrix in panels if np.isfinite(matrix).any()]
+            largest = max(magnitudes) if magnitudes else 1.0
+            limits = (-largest, largest)
+        else:
+            limits = settings["color_limits"]
         figures.append((f"memory/cross_scale_{key}.png",
-                        {"key": key, "matrices": matrices, "queries": queries,
-                         "limits": tuple(memory["color_limits"])}))
+                        {"key": key, "panels": panels, "queries": queries, "limits": tuple(limits),
+                         "operators": [operator.name for operator in OperatorName if operator in operators]
+                         if operators else None}))
     return figures

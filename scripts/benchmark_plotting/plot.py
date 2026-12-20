@@ -96,35 +96,35 @@ def run_timing(timing: dict) -> None:
         print(f"Completed batch: {run_timing_batch(timing, 'cross_scale', ['cross_scale'])}")
 
 
-def run_memory_batch(runs: list[MemoryRun], memory: dict, plots: list[str], description: str) -> Path:
+def run_memory_batch(runs: list[MemoryRun], memory_conf: dict, plots: list[str], description: str) -> Path:
     # Prepare and render every figure of this batch.
-    output_dir = Path(memory["output_dir"])
+    output_dir = Path(memory_conf["output_dir"])
     name = publish.batch_name(output_dir, description)
     figures = {}
     for plot in plots:
         prepare, render = MEMORY_KINDS[plot]
-        for relative_path, data in prepare(runs[0] if plot in RUN_KINDS else runs, memory):
+        for relative_path, data in prepare(runs[0] if plot in RUN_KINDS else runs, memory_conf):
             figures[relative_path] = render(data)
             print(f"Rendered {relative_path}")
 
     # Publish figures with a manifest of inputs, config and notices.
     inputs = [{"path": str(run.directory), "benchmark": run.benchmark, "memory": run.memory} for run in runs]
-    manifest = {"kind": "memory", "config": {**memory, "plots": plots}, "inputs": inputs, "notices": take_notices()}
+    manifest = {"kind": "memory", "config": {**memory_conf, "plots": plots}, "inputs": inputs, "notices": take_notices()}
     return publish.publish(output_dir, name, figures, manifest)
 
 
-def run_memory(memory: dict) -> None:
-    unknown = set(memory["plots"]) - set(MEMORY_KINDS)
+def run_memory(memory_conf: dict) -> None:
+    unknown = set(memory_conf["plots"]) - set(MEMORY_KINDS)
     if unknown:
         raise ValueError(f"Unknown plot kinds: {sorted(unknown)}")
-    if not memory["runs"]:
+    if not memory_conf["runs"]:
         raise ValueError("memory: no runs configured (use --runs DIR ...)")
 
     # Discover, load and validate all runs.
-    run_plots = [plot for plot in memory["plots"] if plot in RUN_KINDS]
-    compare_plots = [plot for plot in memory["plots"] if plot not in RUN_KINDS]
-    runs = load.load_memory_runs(discover.discover_memory_runs(memory))
-    validate.validate_memory_loaded(runs, memory["plots"])
+    run_plots = [plot for plot in memory_conf["plots"] if plot in RUN_KINDS]
+    compare_plots = [plot for plot in memory_conf["plots"] if plot not in RUN_KINDS]
+    runs = load.load_memory_runs(discover.discover_memory_runs(memory_conf))
+    validate.validate_memory_loaded(runs, memory_conf["plots"], memory_conf.get("cross_scale"))
 
     # Curves of every run once, then the checks on them; each run keeps the per-run kinds it can draw.
     runs = [prepare_memory.prepare_curves(run) for run in runs]
@@ -135,11 +135,11 @@ def run_memory(memory: dict) -> None:
         if plots:
             merging = "merged" if run.merged_into_join else "unmerged"
             description = f"{run.execution_mode}_{merging}_sf{run.scale_factor}_{run.directory.name.split('_')[0]}"
-            print(f"Completed batch: {run_memory_batch([run], memory, plots, description)}")
+            print(f"Completed batch: {run_memory_batch([run], memory_conf, plots, description)}")
 
     # Comparison kinds: one batch for each kind over all runs.
     for plot in compare_plots:
-        print(f"Completed batch: {run_memory_batch(runs, memory, [plot], plot.replace('_', '-'))}")
+        print(f"Completed batch: {run_memory_batch(runs, memory_conf, [plot], plot.replace('_', '-'))}")
 
 
 def main(argv: list[str]) -> int:

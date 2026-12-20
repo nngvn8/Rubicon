@@ -15,3 +15,5 @@ generated
 benchmarking/*
 !benchmarking/data
 /testing/
+*.pb
+*.bin
