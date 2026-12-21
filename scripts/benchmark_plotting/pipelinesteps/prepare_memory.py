@@ -8,12 +8,14 @@ from dataclasses import replace
 import numpy as np
 import pandas as pd
 
+from helpers.metrics import cross_scale_figures
 from helpers.naming import natural_key
 from helpers.structures import Curve, MemoryRun, OperatorKey, OperatorName, OperatorSegment, Plan, PlanBar, Trace
 
 ALLOC, SHRINK, FREE, TEMP, DROPPED = 0, 1, 2, 3, 4
 MIB = 1024 ** 2
 GRID_S = 0.02  # RSS sampling interval
+CROSS_COLUMNS = ["mode", "merged", "scale", "query", "metric", "round", "value"]  # per-round cross-scale table
 
 
 def level_steps(deltas: list[tuple], temps: list[tuple]) -> list[tuple]:
@@ -343,123 +345,138 @@ def window_metrics(times: np.ndarray, levels: np.ndarray, start_ns: int, end_ns:
     return levels.max() / MIB, integral, integral / (duration_ns / 1e9)
 
 
-def plan_cross_metrics(run: MemoryRun, operators: set[OperatorName] | None) -> dict:
-    # Peak, integral and average per query, one value per measured round, over the plan window.
-    # operators None: the plan's own estimate; else the summed estimates of its operators of these kinds.
-    per_query = {}
+def plan_cross_metrics(run: MemoryRun, operator_kinds: set[OperatorName] | None) -> pd.DataFrame:
+    # Long table of one run, columns CROSS_COLUMNS: one row per measured plan and metric, over the plan window.
+    # operator_kinds None: the plan's own estimate; else the summed estimates of its operators of these kinds.
+    rows = []
     for plan_id, plan in run.measured_plans.items():
         # The plan curve, or the sum of the selected operators' curves; plans without any are left out.
-        if operators is None:
+        if operator_kinds is None:
             curve = run.plan_curves.get(plan_id)
             if curve is None:
                 continue
             times, levels = curve.estimate_t, curve.estimate
         else:
-            keys = [OperatorKey(plan_id, item) for item, operator in plan.operators.items() if operator.name in operators]
-            curves = [run.operator_curves[key] for key in keys if key in run.operator_curves]
+            operator_keys = [OperatorKey(plan_id, item) for item, operator in plan.operators.items()
+                             if operator.name in operator_kinds]
+            curves = [run.operator_curves[key] for key in operator_keys if key in run.operator_curves]
             if not curves:
                 continue
             times, levels = summed_estimate(curves)
 
-        # Metrics of this round.
+        # Metrics of this round, one row each.
         peak, integral, average = window_metrics(times, levels, plan.start_ns, plan.end_ns)
-        values = per_query.setdefault(plan.query, {"peak": [], "integral": [], "average": []})
-        values["peak"].append(peak)
-        values["integral"].append(integral)
-        values["average"].append(average)
-    return per_query
+        for metric, value in (("peak", peak), ("integral", integral), ("average", average)):
+            rows.append((run.execution_mode, run.merged_into_join, int(run.scale_factor), plan.query, metric,
+                         plan.round, value))
+
+    # astype: keeps merged boolean even without rows, so ~ negates it in the cell functions.
+    return pd.DataFrame(rows, columns=CROSS_COLUMNS).astype({"merged": bool})
 
 
-def plan_cross_metrics_statistics(run: MemoryRun, operators: set[OperatorName] | None = None) -> dict:
-    # Per query: median over the measured rounds of each metric, and its spread <metric>_spread in percent,
-    # (max - min) / median over the rounds; NaN without a positive median.
-    metrics_stats = {}
-    for query, values_by_key in plan_cross_metrics(run, operators).items():
-        metrics_stats[query] = {}
-        for key, values in values_by_key.items():
-            median = statistics.median(values)
-            metrics_stats[query][key] = median
-            metrics_stats[query][f"{key}_spread"] = 100 * (max(values) - min(values)) / median if median > 0 else np.nan
-    return metrics_stats
+def merging_medians(cell_rows: pd.DataFrame) -> tuple[float, float]:
+    # Median over the rounds of the non-merged and of the merged rows of one cell; NaN for a side without rows.
+    # df.loc[mask, "value"]: the value column of the rows where the boolean mask is True; ~ negates the mask.
+    non_merged = cell_rows.loc[~cell_rows["merged"], "value"].median()
+    merged = cell_rows.loc[cell_rows["merged"], "value"].median()
+    return non_merged, merged
 
 
-def deviation_matrix(runs: dict, queries: list[str], scale_factors: list[int], key: str) -> np.ndarray:
-    # 100 * (merged / non-merged - 1) per query (rows) and scale factor (columns); NaN without a positive baseline.
-    matrix = np.full((len(queries), len(scale_factors)), np.nan)
-    for column, scale in enumerate(scale_factors):
-        for row, query in enumerate(queries):
-            base = runs[False][scale].get(query, {}).get(key)
-            merged = runs[True][scale].get(query, {}).get(key)
-            if base and merged is not None:
-                matrix[row, column] = 100 * (merged / base - 1)
-    return matrix
+def relative_change(cell_rows: pd.DataFrame) -> float:
+    # 100 * (median merged / median non-merged - 1); NaN without a positive non-merged median.
+    non_merged, merged = merging_medians(cell_rows)
+    return 100 * (merged / non_merged - 1) if non_merged > 0 else np.nan
 
 
-def difference_matrix(runs: dict, queries: list[str], scale_factors: list[int], key: str) -> np.ndarray:
-    # merged - non-merged per query (rows) and scale factor (columns), in the metric's unit; NaN where one is missing.
-    return (value_matrix(runs[True], queries, scale_factors, key)
-            - value_matrix(runs[False], queries, scale_factors, key))
+def absolute_change(cell_rows: pd.DataFrame) -> float:
+    # Median merged - median non-merged, in the metric's unit.
+    non_merged, merged = merging_medians(cell_rows)
+    return merged - non_merged
 
 
-def value_matrix(scales: dict, queries: list[str], scale_factors: list[int], key: str) -> np.ndarray:
-    # The metric of one run per query (rows) and scale factor (columns); NaN where it is missing.
-    matrix = np.full((len(queries), len(scale_factors)), np.nan)
-    for column, scale in enumerate(scale_factors):
-        for row, query in enumerate(queries):
-            matrix[row, column] = scales[scale].get(query, {}).get(key, np.nan)
-    return matrix
+def round_spread(cell_rows: pd.DataFrame) -> float:
+    # (max - min) / median over the rounds of one run, in percent; NaN without a positive median.
+    values = cell_rows["value"]
+    median = values.median()
+    return 100 * (values.max() - values.min()) / median if median > 0 else np.nan
 
 
-def prepare_cross_scale(runs: list[MemoryRun], memory_conf: dict) -> list[tuple]:
-    # Metrics of the plans or of the configured operator kinds, per mode, mat_merging.into_join and scale factor.
-    settings = memory_conf["cross_scale"]
-    operators = {OperatorName[name] for name in settings["operators"]} if settings.get("operators") else None
-    runs_by_mode, rounds = {}, {}
-    for run in runs:
-        # runs_by_mode; dict: mode -> merged -> scale -> query -> metrics
-        # by_merging: dict: merged -> scale factor -> query -> metrics
-        by_merging = runs_by_mode.setdefault(run.execution_mode, {False: {}, True: {}})
-        by_merging[run.merged_into_join][int(run.scale_factor)] = plan_cross_metrics_statistics(run, operators)
-        rounds.setdefault((run.execution_mode, run.merged_into_join), set()).add(run.measured_rounds)
+# view -> (cell_func, compares merged with non-merged). A cell_func turns the rows of one cell into one number.
+CROSS_VIEWS = {
+    "relative": (relative_change, True),
+    "absolute": (absolute_change, True),
+    "spread": (round_spread, False),
+}
+
+
+def view_matrix(metrics_per_round: pd.DataFrame, panel_runs: list[tuple[str, bool]], metric: str, cell_func,
+                queries: list[str], scale_factors: list[int]) -> pd.DataFrame:
+    # Rows of the panel's runs and this metric; apply(tuple, axis=1) builds one (mode, merged) tuple per row,
+    # df[boolean Series] keeps the rows where it is True.
+    in_panel = metrics_per_round[["mode", "merged"]].apply(tuple, axis=1).isin(panel_runs)
+    panel_rows = metrics_per_round[in_panel & (metrics_per_round["metric"] == metric)]
+    if panel_rows.empty:
+        return pd.DataFrame(np.nan, index=queries, columns=scale_factors)
+
+    # groupby + apply: one cell_func call per (query, scale) group -> Series indexed by (query, scale);
+    # unstack("scale"): moves the scale index level into the columns;
+    # reindex: fixes row/column order, missing combinations become NaN.
+    cells = panel_rows.groupby(["query", "scale"]).apply(cell_func)
+    return cells.unstack("scale").reindex(index=queries, columns=scale_factors)
+
+
+def cross_scale_limits(configured: list | None, panels: list[tuple], compares: bool) -> tuple[float, float]:
+    # Configured colour limits, else from the data: symmetric around 0 for comparisons, from 0 for spreads.
+    if configured:
+        return tuple(configured)
+
+    # abs().max().max(): largest magnitude per column, then over the columns; NaN cells are skipped.
+    magnitudes = [matrix.abs().max().max() for _, matrix in panels]
+    finite = [magnitude for magnitude in magnitudes if np.isfinite(magnitude)]
+    largest = max(finite) if finite else 0.0
+    if largest == 0:
+        largest = 1.0  # all cells 0 or NaN: any nonempty range
+    return (-largest, largest) if compares else (0.0, largest)
+
+
+def prepare_cross_scale(runs: list[MemoryRun], memory_settings: dict) -> list[tuple]:
+    # Per-round metrics of the plans or of the configured operator kinds of all runs, in one long table.
+    cross_scale_settings = memory_settings["cross_scale"]
+    operator_names = cross_scale_settings.get("operators")
+    operator_kinds = {OperatorName[name] for name in operator_names} if operator_names else None
+    metrics_table = pd.concat([plan_cross_metrics(run, operator_kinds) for run in runs], ignore_index=True)
 
     # Queries: union over all runs, in natural order; modes in a fixed order.
-    queries = sorted({query for by_merging in runs_by_mode.values() for scales in by_merging.values()
-                      for metrics in scales.values() for query in metrics}, key=natural_key)
-    modes = [mode for mode in ("sequential", "concurrent") if mode in runs_by_mode]
+    queries = sorted(metrics_table["query"].unique(), key=natural_key)
+    modes = [mode for mode in ("sequential", "concurrent") if mode in set(metrics_table["mode"])]
 
-    # One figure per metric. Spread: one matrix per mode and mat_merging. Others: merged vs non-merged per mode,
-    # relative (<metric>) or absolute (<metric>_diff).
+    # One figure per (metric, view). Comparison views: one panel per mode; spread: one per mode and mat_merging.
     figures = []
-    for key in settings["metrics"]:
-        metric = key.removesuffix("_diff")
+    for metric, view in cross_scale_figures(cross_scale_settings):
+        cell_func, compares = CROSS_VIEWS[view]
         panels = []
         for mode in modes:
-            by_merging = runs_by_mode[mode]
-            scale_factors = sorted(by_merging[False])
-            
-            # In each case we pass through the key to build matrices respective content
-            if key.endswith("_spread"):
-                for merged in (False, True):
-                    counts = "/".join(str(count) for count in sorted(rounds[(mode, merged)]))
-                    title = f"{mode.capitalize()}, {'merged' if merged else 'non-merged'} (n={counts})"
-                    panels.append((title, scale_factors, value_matrix(by_merging[merged], queries, scale_factors, key)))
-            elif key.endswith("_diff"):
-                panels.append((mode.capitalize(), scale_factors,
-                               difference_matrix(by_merging, queries, scale_factors, metric)))
-            else:
-                panels.append((mode.capitalize(), scale_factors, deviation_matrix(by_merging, queries, scale_factors, key)))
+            mode_rows = metrics_table[metrics_table["mode"] == mode]
+            scale_factors = sorted(mode_rows["scale"].unique())
+            if compares:
+                matrix = view_matrix(metrics_table, [(mode, False), (mode, True)], metric, cell_func, queries,
+                                     scale_factors)
+                panels.append((mode.capitalize(), matrix))
+                continue
 
-        # Colour limits: configured percentages; absolute differences symmetric around 0 up to the largest magnitude.
-        if key.endswith("_spread"):
-            limits = settings["spread_limits"]
-        elif key.endswith("_diff"):
-            magnitudes = [np.nanmax(np.abs(matrix)) for _, _, matrix in panels if np.isfinite(matrix).any()]
-            largest = max(magnitudes) if magnitudes else 1.0
-            limits = (-largest, largest)
-        else:
-            limits = settings["color_limits"]
-        figures.append((f"memory/cross_scale_{key}.png",
-                        {"key": key, "panels": panels, "queries": queries, "limits": tuple(limits),
-                         "operators": [operator.name for operator in OperatorName if operator in operators]
-                         if operators else None}))
+            # Spread: n in the title; groupby(...).size(): rows per group, i.e. measured rounds of each cell.
+            for merged in (False, True):
+                run_rows = mode_rows[(mode_rows["merged"] == merged) & (mode_rows["metric"] == metric)]
+                round_counts = sorted(run_rows.groupby(["query", "scale"]).size().unique())
+                round_count_label = "/".join(str(count) for count in round_counts)
+                title = f"{mode.capitalize()}, {'merged' if merged else 'non-merged'} (n={round_count_label})"
+                panels.append((title, view_matrix(metrics_table, [(mode, merged)], metric, cell_func, queries,
+                                                  scale_factors)))
+
+        # Figure data; operator kinds in OperatorName order for the title.
+        limits = cross_scale_limits((cross_scale_settings.get("limits") or {}).get(view), panels, compares)
+        operator_kind_names = [kind.name for kind in OperatorName if kind in operator_kinds] if operator_kinds else None
+        figures.append((f"memory/cross_scale_{metric}_{view}.png",
+                        {"metric": metric, "view": view, "panels": panels, "limits": limits,
+                         "operator_kinds": operator_kind_names}))
     return figures

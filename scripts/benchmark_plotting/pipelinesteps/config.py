@@ -4,7 +4,7 @@ The settings have the shape of config.yaml, with every path absolute:
     timing: baseline and comparison {directory, label}, metrics, queries, plots, queries_per_page,
             change_queries_per_page, min_ci_n, bootstrap {resamples, confidence, seed},
             cross_scale {metric, scaling_interval, color_limits, pairs [{baseline, comparison}]}, output_dir, name (optional)
-    memory: runs [directory], plots, cross_scale {operators, metrics, color_limits, spread_limits}, output_dir
+    memory: runs [directory], plots, cross_scale {operators, metrics, views, limits}, output_dir
 plot.py hands settings["timing"] or settings["memory"] to the steps; the runs they produce are in helpers/structures.py.
 """
 import argparse

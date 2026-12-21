@@ -96,13 +96,20 @@ class ValidateMemoryTests(unittest.TestCase):
                 validate.validate_memory_loaded(runs, plots)
 
     def test_cross_scale_settings_need_known_names_and_plan_structure(self):
-        run = make_run(plans=[make_plan(1, 1, 5)])
-        cases = (("unknown metric", {"metrics": ["median"], "operators": None}),
-                 ("unknown operator", {"metrics": ["peak"], "operators": ["JOIN"]}),
-                 ("no plan_structure.json", {"metrics": ["peak"], "operators": ["MATERIALIZE"]}))
-        for name, cross_scale in cases:
+        # A merged and a non-merged run with one measured plan each, without plan_structure.json.
+        runs = [benchmark_run(merged=False), benchmark_run(merged=True)]
+        for run in runs:
+            run.plans = [make_plan(1, 1, 5)]
+        valid = {"metrics": ["peak"], "views": ["relative"], "limits": {"relative": [-20, 20]}, "operators": None}
+        cases = (("unknown metric", {"metrics": ["median"]}),
+                 ("unknown view", {"views": ["peak_diff"]}),
+                 ("limits for an unknown view", {"limits": {"ratio": [0, 1]}}),
+                 ("unknown operator", {"operators": ["JOIN"]}),
+                 ("no plan_structure.json", {"operators": ["MATERIALIZE"]}))
+        validate.validate_memory_loaded(runs, ["cross_scale"], valid)
+        for name, change in cases:
             with self.subTest(name), self.assertRaises(ValueError):
-                validate.validate_memory_loaded([run], ["timeline", "cross_scale"], cross_scale)
+                validate.validate_memory_loaded(runs, ["cross_scale"], {**valid, **change})
 
     def test_mean_view_skipped_with_one_round(self):
         notices.take_notices()

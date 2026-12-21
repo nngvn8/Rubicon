@@ -39,10 +39,11 @@ memory:
     # Operator kinds whose summed estimate curves are measured, e.g. [MATERIALIZE, HASHJOIN, HASHJOIN_MAT]
     # (names of helpers/structures.py OperatorName; needs plan_structure.json); null = the whole plan.
     operators: null
-    # peak, integral, average: merged vs non-merged deviation of the median over the measured rounds.
-    # <metric>_diff: merged - non-merged of these medians, absolute (MiB or MiB*s).
-    # <metric>_spread: (max - min) / median over the measured rounds, per run.
+    # One figure per metric and view. Metrics per plan and round: peak, integral, average of the estimate.
+    # Views: relative (merged vs non-merged median, %), absolute (merged - non-merged median, MiB or MiB*s),
+    # spread ((max - min) / median over the measured rounds, %, per run).
     metrics: [peak, integral, average]
-    color_limits: [-20, 20]  # deviation colour range in percent
-    spread_limits: [0, 50]  # spread colour range in percent
+    views: [relative]
+    # Colour range per view; null = from the data.
+    limits: {relative: [-20, 20], absolute: null, spread: [0, 50]}
   output_dir: ../../benchmarking/plots/memory

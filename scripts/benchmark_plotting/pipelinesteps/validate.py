@@ -2,11 +2,10 @@
 import json
 import math
 
-from helpers.metrics import METRICS
+from helpers.metrics import CROSS_SCALE_METRICS, CROSS_SCALE_VIEWS, METRICS, cross_scale_figures
 from helpers.notices import warn
 from helpers.structures import MemoryRun, OperatorName, TimingRun
 
-CROSS_METRICS = ("peak", "integral", "average")
 COMPARED_METADATA = ("warmup_rounds", "query_order", "mat_merging", "plan_source", "cu_restarted_between_runs")
 
 
@@ -162,32 +161,37 @@ def check_memory_run(run: MemoryRun) -> None:
         warn(f"{name}: {dropped} memory events were dropped; levels are incomplete")
 
 
-def check_cross_scale_settings(runs: list[MemoryRun], cross_scale: dict) -> None:
-    # Metric and operator names must be known.
-    for key in cross_scale["metrics"]:
-        if key.removesuffix("_spread").removesuffix("_diff") not in CROSS_METRICS:
-            raise ValueError(f"cross_scale: unknown metric {key}; use {', '.join(CROSS_METRICS)}, "
-                             "<metric>_diff or <metric>_spread")
-    operators = cross_scale.get("operators") or []
-    unknown = [name for name in operators if name not in OperatorName.__members__]
-    if unknown:
-        raise ValueError(f"cross_scale: unknown operators {unknown}; use names of OperatorName")
+def check_cross_scale_settings(runs: list[MemoryRun], cross_scale_settings: dict) -> None:
+    # Every figure needs a known metric and view; limits only for known views; operator names must be known.
+    figures = cross_scale_figures(cross_scale_settings)
+    for metric, view in figures:
+        if metric not in CROSS_SCALE_METRICS:
+            raise ValueError(f"cross_scale: unknown metric {metric}; use {', '.join(CROSS_SCALE_METRICS)}")
+        if view not in CROSS_SCALE_VIEWS:
+            raise ValueError(f"cross_scale: unknown view {view}; use {', '.join(CROSS_SCALE_VIEWS)}")
+    unknown_limits = sorted(set(cross_scale_settings.get("limits") or {}) - set(CROSS_SCALE_VIEWS))
+    if unknown_limits:
+        raise ValueError(f"cross_scale: limits for unknown views {unknown_limits}")
+    operator_names = cross_scale_settings.get("operators") or []
+    unknown_operators = [name for name in operator_names if name not in OperatorName.__members__]
+    if unknown_operators:
+        raise ValueError(f"cross_scale: unknown operators {unknown_operators}; use names of OperatorName")
 
     # Selected operators need the plan structure of every measured plan; a spread needs two rounds.
-    spread = any(key.endswith("_spread") for key in cross_scale["metrics"])
+    spread_requested = any(view == "spread" for _, view in figures)
     for run in runs:
-        name = run.directory.name
-        if operators and any(plan.operators is None for plan in run.measured_plans.values()):
-            raise ValueError(f"{name}: cross_scale.operators needs plan_structure.json covering every query")
-        if spread and len({plan.round for plan in run.measured_plans.values()}) < 2:
-            warn(f"{name}: spread over fewer than two measured rounds is 0 by definition")
+        run_name = run.directory.name
+        if operator_names and any(plan.operators is None for plan in run.measured_plans.values()):
+            raise ValueError(f"{run_name}: cross_scale.operators needs plan_structure.json covering every query")
+        if spread_requested and len({plan.round for plan in run.measured_plans.values()}) < 2:
+            warn(f"{run_name}: spread over fewer than two measured rounds is 0 by definition")
 
 
-def validate_memory_loaded(runs: list[MemoryRun], plots: list[str], cross_scale: dict | None = None) -> None:
+def validate_memory_loaded(runs: list[MemoryRun], plots: list[str], cross_scale_settings: dict | None = None) -> None:
     for run in runs:
         check_memory_run(run)
-    if "cross_scale" in plots and cross_scale is not None:
-        check_cross_scale_settings(runs, cross_scale)
+    if "cross_scale" in plots and cross_scale_settings is not None:
+        check_cross_scale_settings(runs, cross_scale_settings)
 
     # Overview and cross-scale need mode and scale factor.
     if not {"overview", "cross_scale"} & set(plots):
