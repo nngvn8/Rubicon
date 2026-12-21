@@ -18,6 +18,25 @@ CROSS_TITLES = {
     "integral": ("Estimated memory integral", "integral over the plan window"),
     "average": ("Average estimated memory", "integral / plan duration"),
 }
+# view -> colormap; colour scaling (norm class, extra options); light point of the colormap (0..1, where dark text
+# stays readable); cell text formats for values below and from 10; colour-bar label; figure title; colour-bar extension.
+CROSS_VIEW_STYLES = {
+    "relative": {"cmap": "RdBu_r", "norm": (TwoSlopeNorm, {"vcenter": 0}), "light": 0.5,
+                 "formats": ("{:+.1f}%", "{:+.1f}%"), "colorbar_label": "Deviation (%) · colors clipped at limits",
+                 "title": "{title}: merged vs non-merged materialization (median over rounds; {definition})\n"
+                          "Negative (blue) = merged uses less; positive (red) = merged uses more",
+                 "extend": "both"},
+    "absolute": {"cmap": "RdBu_r", "norm": (SymLogNorm, {"linthresh": 1.0}), "light": 0.5,
+                 "formats": ("{:+.1f}", "{:+,.0f}"), "colorbar_label": "Merged − non-merged ({unit}) · symmetric log scale",
+                 "title": "{title}: merged − non-merged materialization, absolute (median over rounds; {definition})\n"
+                          "Values in {unit}. Negative (blue) = merged uses less; positive (red) = merged uses more",
+                 "extend": "neither"},
+    "spread": {"cmap": "Reds", "norm": (Normalize, {}), "light": 0.0,
+               "formats": ("{:.1f}%", "{:.1f}%"), "colorbar_label": "Spread (%) · colors clipped at limit",
+               "title": "{title}: spread over the measured rounds, (max − min) / median ({definition})\n"
+                        "n = measured rounds per run; the range grows with n",
+               "extend": "max"},
+}
 
 
 def render_memory(data: dict):
@@ -127,63 +146,46 @@ def render_overview(data: dict):
 
 
 def render_cross_scale(data: dict):
-    # One matrix per panel, query by scale factor: merged-vs-non-merged deviation per mode, or spread per run.
-    key = data["key"]
-    spread, difference = key.endswith("_spread"), key.endswith("_diff")
-    metric = key.removesuffix("_spread").removesuffix("_diff")
-    title, definition = CROSS_TITLES[metric]
-    unit = CROSS_UNITS[metric]
-    queries, panels = data["queries"], data["panels"]
+    # One matrix per panel, query by scale factor; everything view-specific comes from CROSS_VIEW_STYLES.
+    style = CROSS_VIEW_STYLES[data["view"]]
+    title, definition = CROSS_TITLES[data["metric"]]
+    unit = CROSS_UNITS[data["metric"]]
+    panels = data["panels"]
+    queries = list(panels[0][1].index)
     lower, upper = data["limits"]
 
-    # Deviation diverges around 0 (blue = merged uses less); spread starts at 0; absolute differences span several
-    # orders of magnitude over the scale factors, so their colours are logarithmic beyond 1 unit.
-    cmap = plt.get_cmap("Reds" if spread else "RdBu_r").copy()
+    # Colours of the view; cells without data stay grey.
+    cmap = plt.get_cmap(style["cmap"]).copy()
     cmap.set_bad("#eeeeee")
-    if spread:
-        norm = Normalize(vmin=lower, vmax=upper)
-    elif difference:
-        norm = SymLogNorm(linthresh=1.0, vmin=lower, vmax=upper)
-    else:
-        norm = TwoSlopeNorm(vmin=lower, vcenter=0, vmax=upper)
+    norm_class, norm_options = style["norm"]
+    norm = norm_class(vmin=lower, vmax=upper, **norm_options)
+    small_format, large_format = style["formats"]
+    light = style["light"]
     figure, axes = plt.subplots(1, len(panels), figsize=(5.5 * len(panels) + 1.5, max(5, 0.48 * len(queries) + 2.5)),
                                 sharey=True, squeeze=False)
     axes = axes[0]
 
-    # Cells with their value; white text on strong colours.
-    for axis, (panel_title, scale_factors, matrix) in zip(axes, panels):
-        image = axis.imshow(np.ma.masked_invalid(matrix), aspect="auto", cmap=cmap, norm=norm)
-        axis.set_xticks(range(len(scale_factors)), [f"SF {scale}" for scale in scale_factors])
+    # Cells with their value; white text where the colour is far from the colormap's light point.
+    for axis, (panel_title, matrix) in zip(axes, panels):
+        values = matrix.to_numpy(dtype=float)
+        image = axis.imshow(np.ma.masked_invalid(values), aspect="auto", cmap=cmap, norm=norm)
+        axis.set_xticks(range(len(matrix.columns)), [f"SF {scale}" for scale in matrix.columns])
         axis.set_yticks(range(len(queries)), [query.removesuffix(".pb") for query in queries])
         for row in range(len(queries)):
-            for column in range(len(scale_factors)):
-                value = matrix[row, column]
-                if difference:
-                    strong = np.isfinite(value) and abs(value) > 1 and np.log10(abs(value)) > 0.6 * np.log10(upper)
-                    text = f"{value:+,.0f}" if abs(value) >= 10 else f"{value:+.1f}"
-                else:
-                    strong = np.isfinite(value) and (value > 0.6 * upper or value < 0.6 * lower)
-                    text = f"{value:.1f}%" if spread else f"{value:+.1f}%"
-                text = text if np.isfinite(value) else "N/A"
-                axis.text(column, row, text, ha="center", va="center", color="white" if strong else "#17212b")
+            for column in range(len(matrix.columns)):
+                value = values[row, column]
+                text, dark_cell = "N/A", False
+                if np.isfinite(value):
+                    text = (small_format if abs(value) < 10 else large_format).format(value)
+                    dark_cell = abs(float(norm(value)) - light) > 0.6 * max(light, 1 - light)
+                axis.text(column, row, text, ha="center", va="center", color="white" if dark_cell else "#17212b")
         axis.set_title(panel_title)
 
-    # Colour bar and title; the operator line only when the metric covers selected operators instead of the plan.
-    if difference:
-        label = f"Merged − non-merged ({unit}) · symmetric log scale"
-        heading = (f"{title}: merged − non-merged materialization, absolute (median over rounds; {definition})\n"
-                   f"Values in {unit}. Negative (blue) = merged uses less; positive (red) = merged uses more")
-    elif spread:
-        label = "Spread (%) · colors clipped at limit"
-        heading = (f"{title}: spread over the measured rounds, (max − min) / median ({definition})\n"
-                   "n = measured rounds per run; the range grows with n")
-    else:
-        label = "Deviation (%) · colors clipped at limits"
-        heading = (f"{title}: merged vs non-merged materialization (median over rounds; {definition})\n"
-                   "Negative (blue) = merged uses less; positive (red) = merged uses more")
-    if data["operators"]:
-        heading += f"\nOperators: {', '.join(data['operators'])} (sum of their estimate curves)"
-    extend = "max" if spread else "neither" if difference else "both"
-    figure.colorbar(image, ax=list(axes), fraction=0.03, pad=0.02, extend=extend).set_label(label)
-    figure.suptitle(heading)
+    # Colour bar and title; the operator line only when selected operators are measured instead of the plan.
+    colorbar_label = style["colorbar_label"].format(unit=unit)
+    figure_title = style["title"].format(title=title, definition=definition, unit=unit)
+    if data["operator_kinds"]:
+        figure_title += f"\nOperators: {', '.join(data['operator_kinds'])} (sum of their estimate curves)"
+    figure.colorbar(image, ax=list(axes), fraction=0.03, pad=0.02, extend=style["extend"]).set_label(colorbar_label)
+    figure.suptitle(figure_title)
     return figure

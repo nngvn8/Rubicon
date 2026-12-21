@@ -13,6 +13,7 @@ from pipelinesteps import prepare_memory
 MIB = 1024 ** 2
 COLUMNS = ["t_ns", "plan", "item", "value", "kind", "alloc_id"]
 DIRECTORY = Path("/x/run")
+CROSS_BENCHMARK = {"setup": {"execution_mode": "sequential", "scale_factor": 2}, "mat_merging": {"into_join": False}}
 
 
 def make_run(events, plans, samples=None, benchmark=None):
@@ -32,6 +33,18 @@ EVENTS = pd.DataFrame([
     (15, 1, 2, 50, 3, 0), (20, 1, 2, 0, 3, 0),
     (5, 9, 1, 999, 3, 0),  # other plan, must be ignored
 ], columns=COLUMNS)
+
+
+def cross_values(table: pd.DataFrame, metric: str) -> list:
+    # Values of one metric in round order.
+    return table[table["metric"] == metric].sort_values("round")["value"].tolist()
+
+
+def cross_rows(cells: list[tuple]) -> pd.DataFrame:
+    # Long-table rows from (merged, scale, query, value), sequential mode, metric peak, numbered rounds.
+    rows = [("sequential", merged, scale, query, "peak", number, value)
+            for number, (merged, scale, query, value) in enumerate(cells, 1)]
+    return pd.DataFrame(rows, columns=prepare_memory.CROSS_COLUMNS)
 
 
 class MemoryCurvesTests(unittest.TestCase):
@@ -88,7 +101,7 @@ class MemoryCurvesTests(unittest.TestCase):
         events = EVENTS.copy()
         events[["value"]] = events[["value"]] * MIB
         run = make_run(events, [{"plan_id": 1, "query": "q1-1_1.pb", "round": 1, "warmup": False,
-                                 "start_ns": 6, "end_ns": 40}])
+                                 "start_ns": 6, "end_ns": 40}], benchmark=CROSS_BENCHMARK)
 
         # Overview: retained outputs at operator end and the allocation peak.
         metrics = prepare_memory.plan_metrics(run)["q1-1_1.pb"]
@@ -98,37 +111,64 @@ class MemoryCurvesTests(unittest.TestCase):
         # Cross-scale: estimate peak (110 just before t=20); trapezoids over the window 6..40 on the points
         # 6:0, 10:0, 15:30|80, 20:110|60, 30:60, 40:90:
         # (0+30)/2*5 + (80+110)/2*5 + 60*10 + (60+90)/2*10 = 1900 MiB-ns.
-        cross = prepare_memory.plan_cross_metrics_statistics(run)["q1-1_1.pb"]
-        self.assertAlmostEqual(cross["peak"], 110)
-        self.assertAlmostEqual(cross["integral"], 1900 / 1e9)
-        self.assertAlmostEqual(cross["average"], 1900 / 34)
+        table = prepare_memory.plan_cross_metrics(run, None)
+        self.assertEqual(cross_values(table, "peak"), [110])
+        self.assertAlmostEqual(cross_values(table, "integral")[0], 1900 / 1e9)
+        self.assertAlmostEqual(cross_values(table, "average")[0], 1900 / 34)
+        self.assertEqual(table.iloc[0][["mode", "merged", "scale", "query", "round"]].tolist(),
+                         ["sequential", False, 2, "q1-1_1.pb", 1])
 
-    def test_cross_metrics_of_selected_operators_and_spread_over_rounds(self):
+    def test_cross_metrics_per_round_of_the_plan_and_of_selected_operators(self):
         # Plan 2 repeats plan 1's events in round 2 with the window 20..40: on the points 20:110|60, 30:60, 40:90
-        # 60*10 + (60+90)/2*10 = 1350 MiB-ns. Rounds 1900 and 1350: median 1625, spread 550 / 1625.
+        # 60*10 + (60+90)/2*10 = 1350 MiB-ns.
         events = pd.concat([EVENTS, EVENTS[EVENTS["plan"] == 1].assign(plan=2)])
         events[["value"]] = events[["value"]] * MIB
         structure = {1: Operator(1, OperatorName.MATERIALIZE, ()), 2: Operator(2, OperatorName.HASHJOIN, (1,))}
         run = make_run(events, [{"plan_id": 1, "query": "q", "round": 1, "warmup": False, "start_ns": 6, "end_ns": 40,
                                  "operators": structure},
                                 {"plan_id": 2, "query": "q", "round": 2, "warmup": False, "start_ns": 20, "end_ns": 40,
-                                 "operators": structure}])
-        cross = prepare_memory.plan_cross_metrics_statistics(run)["q"]
-        self.assertAlmostEqual(cross["integral"], 1625 / 1e9)
-        self.assertAlmostEqual(cross["integral_spread"], 100 * 550 / 1625)
-        self.assertAlmostEqual(cross["peak_spread"], 0)
+                                 "operators": structure}], benchmark=CROSS_BENCHMARK)
+        table = prepare_memory.plan_cross_metrics(run, None)
+        self.assertEqual([round(value * 1e9, 6) for value in cross_values(table, "integral")], [1900, 1350])
+        self.assertEqual(cross_values(table, "peak"), [110, 110])
 
         # Only the HASHJOIN operator 2: its temporary of 50 from 15 to 20, inside round 1's window only.
-        values = prepare_memory.plan_cross_metrics(run, {OperatorName.HASHJOIN})["q"]
-        self.assertEqual(values["peak"], [50, 50])
-        self.assertEqual([round(value * 1e9, 6) for value in values["integral"]], [250, 0])
+        table = prepare_memory.plan_cross_metrics(run, {OperatorName.HASHJOIN})
+        self.assertEqual(cross_values(table, "peak"), [50, 50])
+        self.assertEqual([round(value * 1e9, 6) for value in cross_values(table, "integral")], [250, 0])
 
-    def test_difference_matrix_is_merged_minus_non_merged(self):
-        # SF 2: 30 - 50; SF 50: q only in the merged run, so NaN.
-        runs = {False: {2: {"q": {"peak": 50.0}}, 50: {}}, True: {2: {"q": {"peak": 30.0}}, 50: {"q": {"peak": 9.0}}}}
-        matrix = prepare_memory.difference_matrix(runs, ["q"], [2, 50], "peak")
-        self.assertEqual(matrix[0, 0], -20.0)
-        self.assertTrue(np.isnan(matrix[0, 1]))
+    def test_cell_functions(self):
+        # Non-merged rounds 40, 60, 50 (median 50); merged rounds 30, 45 (median 37.5).
+        rows = cross_rows([(False, 2, "q", 40), (False, 2, "q", 60), (False, 2, "q", 50),
+                           (True, 2, "q", 30), (True, 2, "q", 45)])
+        self.assertAlmostEqual(prepare_memory.relative_change(rows), 100 * (37.5 / 50 - 1))
+        self.assertAlmostEqual(prepare_memory.absolute_change(rows), -12.5)
+
+        # Spread of the non-merged run: (60 - 40) / 50; a comparison without non-merged rows is NaN.
+        self.assertAlmostEqual(prepare_memory.round_spread(rows[~rows["merged"]]), 40)
+        self.assertTrue(np.isnan(prepare_memory.relative_change(rows[rows["merged"]])))
+
+    def test_view_matrix_selects_panel_runs_and_leaves_missing_cells_nan(self):
+        # q at SF 2 on both sides, at SF 50 only merged; r nowhere; another metric and mode must be ignored.
+        table = cross_rows([(False, 2, "q", 50), (True, 2, "q", 30), (True, 50, "q", 9)])
+        table = pd.concat([table, table.assign(metric="integral", value=1.0), table.assign(mode="concurrent")])
+        matrix = prepare_memory.view_matrix(table, [("sequential", False), ("sequential", True)], "peak",
+                                            prepare_memory.absolute_change, ["q", "r"], [2, 50])
+        self.assertEqual((list(matrix.index), list(matrix.columns)), (["q", "r"], [2, 50]))
+        self.assertEqual(matrix.loc["q", 2], -20)
+        self.assertTrue(np.isnan(matrix.loc["q", 50]))
+        self.assertTrue(matrix.loc["r"].isna().all())
+
+        # A spread panel sees only its own run: the merged run has one round at SF 2 and SF 50, spread 0.
+        spread = prepare_memory.view_matrix(table, [("sequential", True)], "peak", prepare_memory.round_spread,
+                                            ["q"], [2, 50])
+        self.assertEqual(spread.loc["q"].tolist(), [0, 0])
+
+    def test_limits_from_config_or_data(self):
+        panels = [("a", pd.DataFrame([[-3.0, np.nan], [2.0, 1.0]]))]
+        self.assertEqual(prepare_memory.cross_scale_limits([-20, 20], panels, True), (-20, 20))
+        self.assertEqual(prepare_memory.cross_scale_limits(None, panels, True), (-3, 3))
+        self.assertEqual(prepare_memory.cross_scale_limits(None, panels, False), (0, 3))
 
     def test_cross_metrics_window_cuts_a_ramp_and_ends_on_a_jump(self):
         # Buffer ramps 10..30 to 60 and is freed at t=40, exactly at the window end. Window 20..40:
@@ -136,11 +176,12 @@ class MemoryCurvesTests(unittest.TestCase):
         events = pd.DataFrame([(0, 1, 1, 0, 3, 0), (10, 1, 1, 100, 0, 1), (30, 1, 1, -40, 1, 1),
                                (40, 1, 1, -60, 2, 0), (40, 1, 1, 0, 3, 0)], columns=COLUMNS)
         events[["value"]] = events[["value"]] * MIB
-        run = make_run(events, [{"plan_id": 1, "query": "q", "round": 1, "warmup": False, "start_ns": 20, "end_ns": 40}])
-        cross = prepare_memory.plan_cross_metrics_statistics(run)
-        self.assertAlmostEqual(cross["q"]["peak"], 60)
-        self.assertAlmostEqual(cross["q"]["integral"], 1050 / 1e9)
-        self.assertAlmostEqual(cross["q"]["average"], 1050 / 20)
+        run = make_run(events, [{"plan_id": 1, "query": "q", "round": 1, "warmup": False, "start_ns": 20, "end_ns": 40}],
+                       benchmark=CROSS_BENCHMARK)
+        table = prepare_memory.plan_cross_metrics(run, None)
+        self.assertAlmostEqual(cross_values(table, "peak")[0], 60)
+        self.assertAlmostEqual(cross_values(table, "integral")[0], 1050 / 1e9)
+        self.assertAlmostEqual(cross_values(table, "average")[0], 1050 / 20)
 
 
 def samples_frame(seconds: list[float], rss_mib: list[float]) -> pd.DataFrame:

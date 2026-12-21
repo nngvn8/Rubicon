@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -19,15 +20,15 @@ class RenderMemorySmokeTests(unittest.TestCase):
             figure = render_memory.render_memory({"trace": trace, "title": "t", "stacked": stacked, "max_gap_s": 0.1})
             self.assertEqual(len(figure.axes), axes)
 
-    def test_cross_scale_draws_deviation_and_spread_with_missing_cell(self):
-        matrix = np.array([[10.0, np.nan]])
-        for key, panels, limits, operators in (("peak", [("Sequential", [2, 50], matrix)], (-20, 20), None),
-                                               ("integral_spread", [("Sequential, merged (n=10)", [2, 50], matrix)] * 2,
-                                                (0, 50), ["MATERIALIZE", "HASHJOIN_MAT"]),
-                                               ("integral_diff", [("Sequential", [2, 50], np.array([[-4000.0, np.nan]]))],
-                                                (-4000, 4000), None)):
-            data = {"key": key, "panels": panels, "queries": ["q1-1_1.pb"], "limits": limits, "operators": operators}
-            with self.subTest(key=key):
+    def test_cross_scale_draws_every_view_with_missing_cell(self):
+        matrix = pd.DataFrame([[-4000.0, np.nan]], index=["q1-1_1.pb"], columns=[2, 50])
+        for view, panels, limits, operator_kinds in (("relative", [("Sequential", matrix)], (-20, 20), None),
+                                                     ("absolute", [("Sequential", matrix)], (-4000, 4000), None),
+                                                     ("spread", [("Sequential, merged (n=10)", matrix.abs())] * 2,
+                                                      (0, 50), ["MATERIALIZE", "HASHJOIN_MAT"])):
+            data = {"metric": "integral", "view": view, "panels": panels, "limits": limits,
+                    "operator_kinds": operator_kinds}
+            with self.subTest(view=view):
                 self.assertEqual(len(render_memory.render_cross_scale(data).axes), len(panels) + 1)
 
     def test_overview_draws_with_one_and_two_scale_factors(self):
